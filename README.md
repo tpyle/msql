@@ -80,6 +80,7 @@ Runnable programs are in [examples/](examples):
 | `examples/cluster` | Three nodes in one process: replication, a transaction, leave, late join |
 | `examples/migrations` | Shared schema migrations |
 | `examples/kvserver` | A replicated key-value HTTP service, one process per node |
+| `examples/crud` | A REST CRUD service deployed as three containers with Docker Compose |
 
 ## Development
 

@@ -1,0 +1,68 @@
+# Three instances of the CRUD service forming one msql cluster.
+#
+#   docker compose up --build -d
+#   curl -X POST -d '{"title": "try msql"}' http://localhost:8081/todos
+#   curl 'http://localhost:8083/todos?consistent=1'
+#
+# Each instance keeps its state in a named volume, so stopping and starting
+# containers (or the whole stack) preserves the data and the membership.
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/crud/Dockerfile
+  image: msql-crud
+  restart: unless-stopped
+
+x-env: &env
+  # Every node lists all members; a node ignores its own address, and the
+  # list is only used by nodes that are not yet part of the cluster.
+  JOIN: node1:7000,node2:7000,node3:7000
+  # Set MSQL_SECRET in the environment or an .env file for anything beyond
+  # a local trial.
+  SHARED_SECRET: ${MSQL_SECRET:-local-trial-only}
+
+services:
+  node1:
+    <<: *node
+    hostname: node1
+    environment:
+      <<: *env
+      NODE_ID: node1
+      ADVERTISE_ADDR: node1:7000
+      # Exactly one node creates the cluster. The flag is ignored once the
+      # node has state in its volume.
+      BOOTSTRAP: "true"
+    ports:
+      - "8081:8080"
+    volumes:
+      - node1:/data
+
+  node2:
+    <<: *node
+    hostname: node2
+    environment:
+      <<: *env
+      NODE_ID: node2
+      ADVERTISE_ADDR: node2:7000
+    ports:
+      - "8082:8080"
+    volumes:
+      - node2:/data
+
+  node3:
+    <<: *node
+    hostname: node3
+    environment:
+      <<: *env
+      NODE_ID: node3
+      ADVERTISE_ADDR: node3:7000
+    ports:
+      - "8083:8080"
+    volumes:
+      - node3:/data
+
+volumes:
+  node1:
+  node2:
+  node3:

@@ -20,7 +20,7 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `internal/fsm/` | `raft.FSM` over a `Store` interface; tracks the applied index (`WaitApplied`); snapshot stream = 12 byte header + SQLite file. |
 | `internal/transport/` | One TCP listener per node; handshake (mutual HMAC over a shared secret, optional TLS) selects a Raft stream or an RPC stream. Provides the `raft.StreamLayer`. |
 | `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove). |
-| `examples/` | `single`, `cluster` (3 nodes in one process), `migrations`, `kvserver` (multi-process HTTP service). |
+| `examples/` | `single`, `cluster` (3 nodes in one process), `migrations`, `kvserver` (multi-process HTTP service), `crud` (REST service with `Dockerfile` and `docker-compose.yml`; build context is the repository root, see `.dockerignore`). |
 | `wiki/` | User documentation. Keep in sync with behaviour changes. |
 
 ## Design facts worth knowing
