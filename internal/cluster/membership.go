@@ -39,7 +39,7 @@ func (c *Cluster) joinTargets(ctx context.Context) []string {
 // until ctx is done. It returns the leader's applied index at join time.
 func (c *Cluster) join(ctx context.Context) (uint64, error) {
 	req := &request{Op: opJoin, ID: c.cfg.NodeID, Addr: c.trans.Addr(), Voter: !c.cfg.NonVoter}
-	var lastErr error = errors.New("no addresses to join")
+	lastErr := errors.New("no addresses to join")
 	backoff := 20 * time.Millisecond
 	for {
 		for _, addr := range c.joinTargets(ctx) {

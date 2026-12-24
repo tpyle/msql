@@ -23,7 +23,7 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 
 	second, err := msql.Open(
 		msql.WithNodeID("second"),
@@ -35,7 +35,7 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer second.Leave(context.Background())
+	defer func() { _ = second.Leave(context.Background()) }()
 
 	if _, err := second.DB().Exec("CREATE TABLE greetings(text TEXT)"); err != nil {
 		log.Fatal(err)

@@ -106,7 +106,7 @@ func TestOpenValidation(t *testing.T) {
 	}
 	for name, opts := range cases {
 		if n, err := Open(opts...); err == nil {
-			n.Close()
+			_ = n.Close()
 			t.Errorf("%s: expected error", name)
 		}
 	}
@@ -173,14 +173,14 @@ func TestSingleNodeSQL(t *testing.T) {
 	if err := rows.Err(); err != nil || count != 2 {
 		t.Fatalf("rows: %d %v", count, err)
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	// Prepared statements.
 	ins, err := db.PrepareContext(ctx, "INSERT INTO items(name) VALUES(?)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ins.Close()
+	defer func() { _ = ins.Close() }()
 	for _, name := range []string{"a", "b"} {
 		if _, err := ins.ExecContext(ctx, name); err != nil {
 			t.Fatal(err)
@@ -190,7 +190,7 @@ func TestSingleNodeSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sel.Close()
+	defer func() { _ = sel.Close() }()
 	var cnt int
 	if err := sel.QueryRow("a", "b").Scan(&cnt); err != nil || cnt != 2 {
 		t.Fatalf("prepared query: %d %v", cnt, err)
@@ -246,13 +246,13 @@ func TestErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	if _, err := n.Connector().Driver().Open("anything"); err == nil {
 		t.Fatal("expected error")
 	}
 	other := sql.OpenDB(n.Connector())
-	defer other.Close()
+	defer func() { _ = other.Close() }()
 	if got := scanInt(t, ctx, other, "SELECT count(*) FROM t"); got != 1 {
 		t.Fatalf("got %d", got)
 	}
@@ -539,7 +539,7 @@ func TestMigrations(t *testing.T) {
 	// A broken migration fails Open and leaves no trace.
 	bad := Migration{Version: 4, Name: "bad", SQL: "INSERT INTO notes(body) VALUES('partial'); INSERT INTO missing VALUES(1)"}
 	if n, err := Open(testOpts("broken", WithJoin(first.Addr()), WithMigrations(v1, v2, v3, bad))...); err == nil {
-		n.Close()
+		_ = n.Close()
 		t.Fatal("expected the broken migration to fail")
 	}
 	if got := scanInt(t, linear(t), first.DB(), "SELECT count(*) FROM notes WHERE body = 'partial'"); got != 0 {
@@ -659,7 +659,7 @@ func freePort(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	return ln.Addr().String()
 }
 

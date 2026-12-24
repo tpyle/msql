@@ -225,7 +225,7 @@ func TestWithRealStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	row := make([]any, 1)
 	if err := rows.Next(row); err != nil || row[0] != "a" {
 		t.Fatalf("row: %v %v", row, err)

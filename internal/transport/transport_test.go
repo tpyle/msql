@@ -60,7 +60,7 @@ func TestRPCAndRaftStreams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	roundTrip(t, conn, "hello rpc")
 
 	layer := srv.RaftLayer()
@@ -76,18 +76,18 @@ func TestRPCAndRaftStreams(t *testing.T) {
 	}()
 	rc, err := cli.RaftLayer().Dial("bad address", time.Second)
 	if err == nil {
-		rc.Close()
+		_ = rc.Close()
 		t.Fatal("expected dial error")
 	}
 	rc, err = cli.RaftLayer().Dial(raftAddr(srv), 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	select {
 	case sc := <-accepted:
 		go echo(sc)
-		defer sc.Close()
+		defer func() { _ = sc.Close() }()
 	case <-time.After(5 * time.Second):
 		t.Fatal("raft stream was not delivered")
 	}
@@ -135,8 +135,8 @@ func TestServerRejectsBadClients(t *testing.T) {
 func TestClientRejectsBadStatus(t *testing.T) {
 	// A server that knows the secret but answers with a failure status.
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
 	secret := []byte("k")
 	go func() {
 		hello := make([]byte, 6+nonceSize)
@@ -163,7 +163,7 @@ func TestUnknownStreamIsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
 		t.Fatal("expected the server to close the connection")
@@ -178,7 +178,7 @@ func TestCloseClosesAcceptedConns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	roundTrip(t, conn, "x")
 	if err := srv.Close(); err != nil {
 		t.Fatal(err)
@@ -201,13 +201,13 @@ func TestDialErrors(t *testing.T) {
 	// Nothing listens on a closed port.
 	dead, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := dead.Addr().String()
-	dead.Close()
+	_ = dead.Close()
 	if _, err := cli.Dial(context.Background(), addr, StreamRPC); err == nil {
 		t.Fatal("expected dial error")
 	}
 	// A server that never answers the handshake.
 	silent, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer silent.Close()
+	defer func() { _ = silent.Close() }()
 	if _, err := cli.Dial(context.Background(), silent.Addr().String(), StreamRPC); err == nil {
 		t.Fatal("expected handshake timeout")
 	}
@@ -225,7 +225,7 @@ func TestTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	roundTrip(t, conn, "over tls")
 
 	// A plaintext client cannot complete the handshake.
@@ -249,7 +249,7 @@ func TestConcurrentDials(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			roundTrip(t, conn, "ping")
 		}()
 	}

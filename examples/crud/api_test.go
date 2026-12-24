@@ -268,7 +268,7 @@ func TestOptionsFromEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer node.Close()
+	defer func() { _ = node.Close() }()
 	if node.ID() != "x" || !strings.HasPrefix(node.Addr(), "127.0.0.1:") {
 		t.Fatalf("node: %s %s", node.ID(), node.Addr())
 	}

@@ -90,7 +90,7 @@ func exec(t testing.TB, c *Cluster, sql string, args ...any) *command.Response {
 
 func drain(t testing.TB, rows Rows) [][]any {
 	t.Helper()
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out [][]any
 	for {
 		row := make([]any, len(rows.Columns()))
@@ -169,7 +169,7 @@ func TestConfigValidation(t *testing.T) {
 		"no role":     {NodeID: "a", InMemory: true, BindAddr: "127.0.0.1:0"},
 	} {
 		if c, err := New(cfg); err == nil {
-			c.Close()
+			_ = c.Close()
 			t.Errorf("%s: expected error", name)
 		}
 	}
@@ -633,7 +633,7 @@ func TestNoLeader(t *testing.T) {
 	eventually(t, "replication to the survivor", func() bool { return survivor.AppliedIndex() >= nodes[0].AppliedIndex() })
 	for _, n := range nodes {
 		if n != survivor {
-			n.Close()
+			_ = n.Close()
 		}
 	}
 	eventually(t, "leader to disappear", func() bool { _, addr := survivor.Leader(); return addr == "" })
@@ -749,7 +749,7 @@ func TestJoinFailures(t *testing.T) {
 	cfg.Join = []string{nodes[0].Addr()}
 	cfg.JoinTimeout = 500 * time.Millisecond
 	if c, err := New(cfg); err == nil {
-		c.Close()
+		_ = c.Close()
 		t.Fatal("expected join to fail with the wrong secret")
 	}
 	if rep := nodes[0].leaderJoin("", "", true); rep.Err == nil {
@@ -762,7 +762,7 @@ func TestRejoinReplacesStaleMember(t *testing.T) {
 	exec(t, nodes[0], "CREATE TABLE t(id INTEGER PRIMARY KEY)")
 	victim := followerOf(t, nodes)
 	id := victim.ID()
-	victim.Close()
+	_ = victim.Close()
 
 	// The same ID comes back on a new address with empty state.
 	cfg := testConfig(id)
@@ -819,7 +819,7 @@ func freeAddr(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	return ln.Addr().String()
 }
 
@@ -999,7 +999,7 @@ func TestSameAddressDifferentID(t *testing.T) {
 	exec(t, nodes[0], "CREATE TABLE t(id INTEGER PRIMARY KEY)")
 	victim := followerOf(t, nodes)
 	addr := victim.Addr()
-	victim.Close()
+	_ = victim.Close()
 	cfg := testConfig("replacement")
 	cfg.BindAddr = addr
 	for _, n := range nodes {

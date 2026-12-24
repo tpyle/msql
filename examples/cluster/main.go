@@ -48,9 +48,9 @@ func main() {
 	ctx := context.Background()
 
 	a := start("a", msql.WithBootstrap())
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	b := start("b", msql.WithJoin(a.Addr()))
-	defer b.Close()
+	defer func() { _ = b.Close() }()
 	c := start("c", msql.WithJoin(a.Addr()))
 
 	// Any node accepts writes; they are forwarded to the leader.
@@ -94,6 +94,6 @@ func main() {
 
 	// A new node joins later and receives all existing data.
 	d := start("d", msql.WithJoin(a.Addr(), b.Addr()))
-	defer d.Leave(ctx)
+	defer func() { _ = d.Leave(ctx) }()
 	fmt.Printf("late joiner d sees %d events\n", count(d.DB()))
 }

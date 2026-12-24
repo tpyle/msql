@@ -139,7 +139,7 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 		writeDBError(w, err)
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	todos := []Todo{}
 	for rows.Next() {
 		t, err := scanTodo(rows)

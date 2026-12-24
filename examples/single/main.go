@@ -15,7 +15,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 
 	node, err := msql.Open(
 		msql.WithNodeID("only"),
@@ -26,7 +26,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer node.Close()
+	defer func() { _ = node.Close() }()
 
 	db := node.DB()
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS visits(id INTEGER PRIMARY KEY, who TEXT)"); err != nil {

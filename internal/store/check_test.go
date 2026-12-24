@@ -83,7 +83,7 @@ func FuzzCheck(f *testing.F) {
 	f.Add("CREATE TRIGGER a BEGIN CASE END; END")
 	f.Add("'\"`[(,;")
 	f.Fuzz(func(t *testing.T, sql string) {
-		Check(sql) // must not panic
+		_ = Check(sql) // must not panic
 	})
 }
 

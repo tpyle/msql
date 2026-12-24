@@ -56,7 +56,7 @@ func queryAll(t testing.TB, s *Store, sql string, args ...any) [][]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out [][]any
 	for {
 		row := make([]any, len(rows.Columns()))
@@ -91,7 +91,7 @@ func TestApplyAndQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	if cols := rows.Columns(); len(cols) != 6 || cols[1] != "name" {
 		t.Fatalf("columns: %v", cols)
 	}
@@ -234,7 +234,7 @@ func TestSessionQueryWriteVeto(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sess.Rollback()
+	defer func() { _ = sess.Rollback() }()
 	veto := command.Errorf(command.ErrNondeterministic, "no")
 	_, _, err = sess.Query(ctx, stmt("INSERT INTO t VALUES(1) RETURNING id"), func() *command.Error { return veto })
 	if !command.IsKind(err, command.ErrNondeterministic) {
@@ -319,7 +319,7 @@ func TestSessionBlocksApply(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	sess, _ = s.Begin(context.Background())
-	defer sess.Rollback()
+	defer func() { _ = sess.Rollback() }()
 	if _, err := s.Begin(ctx); !command.IsKind(err, command.ErrTimeout) {
 		t.Fatalf("expected timeout, got %v", err)
 	}
@@ -386,7 +386,7 @@ func TestSnapshotRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if err := dst.Restore(f); err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestOpenDiscardsOldData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if got := queryAll(t, s2, "SELECT count(*) FROM sqlite_master"); got[0][0] != int64(0) {
 		t.Fatal("expected an empty database")
 	}

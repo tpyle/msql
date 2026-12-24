@@ -21,7 +21,8 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `internal/transport/` | One TCP listener per node; handshake (mutual HMAC over a shared secret, optional TLS) selects a Raft stream or an RPC stream. Provides the `raft.StreamLayer`. |
 | `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove). |
 | `examples/` | `single`, `cluster` (3 nodes in one process), `migrations`, `kvserver` (multi-process HTTP service), `crud` (REST service with `Dockerfile` and `docker-compose.yml`; build context is the repository root, see `.dockerignore`). |
-| `wiki/` | User documentation. Keep in sync with behaviour changes. |
+| `wiki/` | User documentation. Keep in sync with behaviour changes. Published to the GitHub wiki by `.github/workflows/wiki.yaml`, so link between pages as `Page.md` and to anything outside `wiki/` with a full URL. |
+| `.github/` | `workflows/auto.yaml` (tidy, gofmt, vet, CGO-free build, race tests, golangci-lint; job name `Test and Lint`), `workflows/wiki.yaml`, `dependabot.yml`, `CODEOWNERS`. |
 
 ## Design facts worth knowing
 
@@ -78,9 +79,15 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 gofmt -l .
 go vet ./...
 go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
 go test -race ./...
 CGO_ENABLED=0 go build ./...
 ```
+
+CI runs golangci-lint with its default linters, which include errcheck:
+an ignored error must be explicit (`_ = x.Close()`,
+`defer func() { _ = x.Close() }()`). Keep the version in
+`.github/workflows/auto.yaml` and the command above the same.
 
 The `staticcheck` and `golangci-lint` binaries installed on the development
 machine were built with an older Go and cannot analyse this module; use

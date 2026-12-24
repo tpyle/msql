@@ -251,7 +251,7 @@ func (r *Rows) Close() error { return r.rows.Close() }
 
 // Buffer drains the result set into memory and closes it.
 func (r *Rows) Buffer() (*command.Rows, error) {
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	out := &command.Rows{Columns: r.cols, DeclTypes: r.types}
 	row := make([]any, len(r.cols))
 	for {

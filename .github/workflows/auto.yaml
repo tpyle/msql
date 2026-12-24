@@ -1,0 +1,49 @@
+name: Auto
+
+on:
+  push:
+    branches:
+      - trunk
+  pull_request:
+    branches:
+      - trunk
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # A trunk ruleset can require this check by name.
+    name: Test and Lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      # The library must stay usable in scratch containers.
+      - name: Build without cgo
+        run: CGO_ENABLED=0 go build ./...
+
+      - name: Test
+        run: go test -race -coverprofile=coverage.out ./...
+
+      # The golangci-lint release must be built with a Go version at least
+      # as new as the one in go.mod.
+      - name: Lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
