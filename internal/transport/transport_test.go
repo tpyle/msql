@@ -1,0 +1,341 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/raft"
+)
+
+func listen(t *testing.T, cfg Config) *Transport {
+	t.Helper()
+	if cfg.BindAddr == "" {
+		cfg.BindAddr = "127.0.0.1:0"
+	}
+	tr, err := Listen(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	return tr
+}
+
+// echo is an RPC handler that copies input back to the peer.
+func echo(c net.Conn) { _, _ = io.Copy(c, c) }
+
+func roundTrip(t *testing.T, conn net.Conn, msg string) {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != msg {
+		t.Fatalf("got %q want %q", buf, msg)
+	}
+}
+
+func TestRPCAndRaftStreams(t *testing.T) {
+	srv := listen(t, Config{Secret: []byte("s3cret")})
+	srv.Serve(echo)
+	cli := listen(t, Config{Secret: []byte("s3cret")})
+
+	conn, err := cli.Dial(context.Background(), srv.Addr(), StreamRPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	roundTrip(t, conn, "hello rpc")
+
+	layer := srv.RaftLayer()
+	if layer.Addr().String() != srv.Addr() || layer.Addr().Network() != "tcp" {
+		t.Fatalf("layer addr: %v", layer.Addr())
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := layer.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	rc, err := cli.RaftLayer().Dial("bad address", time.Second)
+	if err == nil {
+		rc.Close()
+		t.Fatal("expected dial error")
+	}
+	rc, err = cli.RaftLayer().Dial(raftAddr(srv), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	select {
+	case sc := <-accepted:
+		go echo(sc)
+		defer sc.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("raft stream was not delivered")
+	}
+	roundTrip(t, rc, "hello raft")
+	if err := layer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWrongSecret(t *testing.T) {
+	srv := listen(t, Config{Secret: []byte("right")})
+	srv.Serve(echo)
+	cli := listen(t, Config{Secret: []byte("wrong")})
+	_, err := cli.Dial(context.Background(), srv.Addr(), StreamRPC)
+	if !errors.Is(err, ErrAuth) {
+		t.Fatalf("expected ErrAuth, got %v", err)
+	}
+}
+
+func TestServerRejectsBadClients(t *testing.T) {
+	secret := []byte("k")
+	// Client that verifies nothing and sends a bad proof.
+	var c2s, s2c bytes.Buffer
+	c2s.Write(magic[:])
+	c2s.Write([]byte{protocolVersion, StreamRPC})
+	c2s.Write(make([]byte, nonceSize))
+	c2s.Write(make([]byte, macSize))
+	if _, err := serverHandshake(rw{&c2s, &s2c}, secret); !errors.Is(err, ErrAuth) {
+		t.Fatalf("expected ErrAuth, got %v", err)
+	}
+	// Wrong magic.
+	c2s.Reset()
+	c2s.Write(make([]byte, 6+nonceSize))
+	if _, err := serverHandshake(rw{&c2s, &s2c}, secret); err == nil {
+		t.Fatal("expected protocol error")
+	}
+	// Truncated hello.
+	c2s.Reset()
+	c2s.Write([]byte("MS"))
+	if _, err := serverHandshake(rw{&c2s, &s2c}, secret); err == nil {
+		t.Fatal("expected read error")
+	}
+}
+
+func TestClientRejectsBadStatus(t *testing.T) {
+	// A server that knows the secret but answers with a failure status.
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	secret := []byte("k")
+	go func() {
+		hello := make([]byte, 6+nonceSize)
+		_, _ = io.ReadFull(b, hello)
+		_, _ = b.Write(append(make([]byte, nonceSize), mac(secret, 's', hello[6:])...))
+		_, _ = io.ReadFull(b, make([]byte, macSize))
+		_, _ = b.Write([]byte{1})
+	}()
+	if err := clientHandshake(a, secret, StreamRPC); !errors.Is(err, ErrAuth) {
+		t.Fatalf("expected ErrAuth, got %v", err)
+	}
+}
+
+type rw struct {
+	io.Reader
+	io.Writer
+}
+
+func TestUnknownStreamIsClosed(t *testing.T) {
+	srv := listen(t, Config{})
+	srv.Serve(echo)
+	cli := listen(t, Config{})
+	conn, err := cli.Dial(context.Background(), srv.Addr(), 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected the server to close the connection")
+	}
+}
+
+func TestCloseClosesAcceptedConns(t *testing.T) {
+	srv := listen(t, Config{})
+	srv.Serve(echo)
+	cli := listen(t, Config{})
+	conn, err := cli.Dial(context.Background(), srv.Addr(), StreamRPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	roundTrip(t, conn, "x")
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Close() // idempotent
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected closed connection")
+	}
+	if _, err := srv.Dial(context.Background(), cli.Addr(), StreamRPC); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := srv.RaftLayer().Accept(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestDialErrors(t *testing.T) {
+	cli := listen(t, Config{HandshakeTimeout: 200 * time.Millisecond})
+	// Nothing listens on a closed port.
+	dead, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := dead.Addr().String()
+	dead.Close()
+	if _, err := cli.Dial(context.Background(), addr, StreamRPC); err == nil {
+		t.Fatal("expected dial error")
+	}
+	// A server that never answers the handshake.
+	silent, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer silent.Close()
+	if _, err := cli.Dial(context.Background(), silent.Addr().String(), StreamRPC); err == nil {
+		t.Fatal("expected handshake timeout")
+	}
+	if _, err := Listen(Config{BindAddr: "not an address"}); err == nil {
+		t.Fatal("expected listen error")
+	}
+}
+
+func TestTLS(t *testing.T) {
+	cfg := selfSigned(t)
+	srv := listen(t, Config{TLS: cfg, Secret: []byte("k")})
+	srv.Serve(echo)
+	cli := listen(t, Config{TLS: cfg, Secret: []byte("k")})
+	conn, err := cli.Dial(context.Background(), srv.Addr(), StreamRPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	roundTrip(t, conn, "over tls")
+
+	// A plaintext client cannot complete the handshake.
+	plain := listen(t, Config{Secret: []byte("k"), HandshakeTimeout: time.Second})
+	if _, err := plain.Dial(context.Background(), srv.Addr(), StreamRPC); err == nil {
+		t.Fatal("expected failure without TLS")
+	}
+}
+
+func TestConcurrentDials(t *testing.T) {
+	srv := listen(t, Config{Secret: []byte("k")})
+	srv.Serve(echo)
+	cli := listen(t, Config{Secret: []byte("k")})
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := cli.Dial(context.Background(), srv.Addr(), StreamRPC)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			roundTrip(t, conn, "ping")
+		}()
+	}
+	wg.Wait()
+}
+
+func TestResolveAdvertise(t *testing.T) {
+	ifaces := func(addrs ...string) func() ([]net.Addr, error) {
+		return func() ([]net.Addr, error) {
+			var out []net.Addr
+			for _, a := range addrs {
+				ip, n, err := net.ParseCIDR(a)
+				if err != nil {
+					return nil, err
+				}
+				n.IP = ip
+				out = append(out, n)
+			}
+			return out, nil
+		}
+	}
+	specific := &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 7000}
+	any4 := &net.TCPAddr{IP: net.IPv4zero, Port: 7000}
+	cases := []struct {
+		name      string
+		bound     net.Addr
+		advertise string
+		ifaces    func() ([]net.Addr, error)
+		want      string
+		wantErr   bool
+	}{
+		{"explicit", any4, "db.example:9000", nil, "db.example:9000", false},
+		{"explicit without port", any4, "db.example", nil, "db.example:7000", false},
+		{"explicit without host", any4, ":9000", nil, "", true},
+		{"bound to specific", specific, "", nil, "10.0.0.5:7000", false},
+		{"unspecified picks private", any4, "", ifaces("127.0.0.1/8", "169.254.1.1/16", "fe80::1/64", "192.168.1.9/24"), "192.168.1.9:7000", false},
+		{"unspecified falls back to loopback", any4, "", ifaces("127.0.0.1/8"), "127.0.0.1:7000", false},
+		{"interface error", any4, "", func() ([]net.Addr, error) { return nil, errors.New("boom") }, "", true},
+		{"not tcp", &net.UnixAddr{Name: "x"}, "", nil, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveAdvertise(tc.bound, tc.advertise, tc.ifaces)
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("got %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func raftAddr(t *Transport) raft.ServerAddress { return raft.ServerAddress(t.Addr()) }
+
+// selfSigned builds a TLS configuration usable by both ends of a loopback
+// connection.
+func selfSigned(t *testing.T) *tls.Config {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "msql-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		RootCAs:      pool,
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+}

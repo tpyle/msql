@@ -1,0 +1,338 @@
+package cluster
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"github.com/hashicorp/raft"
+
+	"github.com/tpyle/msql/internal/command"
+	"github.com/tpyle/msql/internal/store"
+)
+
+// Rows iterates over a result set.
+type Rows interface {
+	// Columns returns the column names.
+	Columns() []string
+	// DeclTypes returns the declared type of each column, empty for
+	// expressions.
+	DeclTypes() []string
+	// Next copies the next row into dest and returns io.EOF after the last.
+	Next(dest []any) error
+	// Close releases the result set.
+	Close() error
+}
+
+// bufferedRows iterates over a result set held in memory.
+type bufferedRows struct {
+	rows *command.Rows
+	pos  int
+}
+
+func newBufferedRows(r *command.Rows) Rows {
+	if r == nil {
+		r = &command.Rows{}
+	}
+	return &bufferedRows{rows: r}
+}
+
+func (b *bufferedRows) Columns() []string   { return b.rows.Columns }
+func (b *bufferedRows) DeclTypes() []string { return b.rows.DeclTypes }
+func (b *bufferedRows) Close() error        { return nil }
+func (b *bufferedRows) Next(dest []any) error {
+	if b.pos >= len(b.rows.Data) {
+		return io.EOF
+	}
+	for i, v := range b.rows.Data[b.pos] {
+		dest[i] = v.Any()
+	}
+	b.pos++
+	return nil
+}
+
+// forLeader repeatedly invokes attempt with the current leader until it
+// stops asking for a retry. local is true when this node is the leader,
+// otherwise addr is the leader's address. Between attempts, and while no
+// leader is known, it backs off until ctx is done.
+func (c *Cluster) forLeader(ctx context.Context, attempt func(local bool, addr string) (retry bool, err error)) error {
+	backoff := 5 * time.Millisecond
+	for {
+		if c.closed.Load() {
+			return errClosed
+		}
+		switch state := c.raft.State(); state {
+		case raft.Shutdown:
+			return command.Errorf(command.ErrNoLeader, "node is no longer part of the cluster")
+		case raft.Leader:
+			if retry, err := attempt(true, ""); !retry {
+				return err
+			}
+		default:
+			if addr, _ := c.raft.LeaderWithID(); addr != "" && string(addr) != c.trans.Addr() {
+				if retry, err := attempt(false, string(addr)); !retry {
+					return err
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			if _, addr := c.Leader(); addr != "" {
+				return command.Errorf(command.ErrTimeout, "request to the leader did not complete: %v", ctx.Err())
+			}
+			return command.Errorf(command.ErrNoLeader, "none was elected before the deadline (%v)", ctx.Err())
+		case <-c.ctx.Done():
+			return errClosed
+		case <-time.After(backoff):
+		}
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
+func isNotLeader(e *command.Error) bool { return e != nil && e.Kind == command.ErrNotLeader }
+
+// route delivers a request to the leader, wherever it is, and returns its
+// reply. idempotent states whether the request may be sent again after a
+// failure that leaves its outcome unknown.
+func (c *Cluster) route(ctx context.Context, req *request, idempotent bool) (*reply, error) {
+	ctx, cancel := c.opContext(ctx)
+	defer cancel()
+	var out *reply
+	err := c.forLeader(ctx, func(local bool, addr string) (bool, error) {
+		var rep *reply
+		if local {
+			rep = c.serve(ctx, req)
+		} else {
+			var sent bool
+			var err error
+			rep, sent, err = c.callAddr(ctx, addr, req)
+			if err != nil {
+				if sent && !idempotent {
+					return false, command.Errorf(command.ErrResultUnknown,
+						"connection to the leader failed while the write was in flight; it may or may not have been applied: %v", err)
+				}
+				return true, nil
+			}
+		}
+		if isNotLeader(rep.Err) {
+			return true, nil
+		}
+		out = rep
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out.Err != nil {
+		return nil, out.Err
+	}
+	return out, nil
+}
+
+// opContext bounds an operation by the apply timeout when the caller did
+// not set a deadline.
+func (c *Cluster) opContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, c.cfg.ApplyTimeout)
+}
+
+// serve executes a non-transactional request on this node, which must be
+// the leader. Other nodes answer with an ErrNotLeader reply.
+func (c *Cluster) serve(ctx context.Context, req *request) *reply {
+	if c.raft.State() != raft.Leader {
+		return &reply{Err: c.notLeader()}
+	}
+	switch req.Op {
+	case opExecute:
+		return c.leaderExecute(ctx, req.Batch)
+	case opQuery:
+		return c.leaderQuery(ctx, req.Stmt)
+	case opJoin:
+		return c.leaderJoin(req.ID, req.Addr, req.Voter)
+	case opRemove:
+		return c.leaderRemove(req.ID)
+	default:
+		return &reply{Err: command.Errorf(command.ErrInternal, "unknown request type %d", req.Op)}
+	}
+}
+
+func (c *Cluster) notLeader() *command.Error {
+	_, addr := c.Leader()
+	return &command.Error{Kind: command.ErrNotLeader, Msg: "node is not the leader", Leader: addr}
+}
+
+// leaderExecute proposes a batch to Raft and waits for it to be applied.
+func (c *Cluster) leaderExecute(ctx context.Context, batch *command.Batch) *reply {
+	if batch == nil {
+		return &reply{Err: command.Errorf(command.ErrInternal, "missing batch")}
+	}
+	for _, stmt := range batch.Statements {
+		if err := store.Check(stmt.SQL); err != nil {
+			return &reply{Err: err}
+		}
+	}
+	data, err := command.EncodeBatch(batch)
+	if err != nil {
+		return errReply(err)
+	}
+	if err := c.writeLock.Acquire(ctx, 1); err != nil {
+		return &reply{Err: command.Errorf(command.ErrTimeout, "timed out waiting for a running transaction: %v", err)}
+	}
+	defer c.writeLock.Release(1)
+	return c.propose(data)
+}
+
+// propose appends an encoded batch to the Raft log and returns the outcome
+// of applying it. The caller holds the write lock.
+func (c *Cluster) propose(data []byte) *reply {
+	f := c.raft.Apply(data, c.cfg.ApplyTimeout)
+	if err := f.Error(); err != nil {
+		_, addr := c.Leader()
+		return &reply{Err: mapRaftErr(err, addr)}
+	}
+	resp, ok := f.Response().(*command.Response)
+	if !ok {
+		return &reply{Err: command.Errorf(command.ErrInternal, "unexpected state machine response %T", f.Response())}
+	}
+	if resp.Err != nil {
+		return &reply{Err: resp.Err, Index: resp.Index}
+	}
+	return &reply{Resp: resp, Index: resp.Index}
+}
+
+// leaderReadCheck confirms that this node is still the leader and that its
+// database reflects every write acknowledged so far, which makes a
+// following local read linearizable.
+func (c *Cluster) leaderReadCheck() *command.Error {
+	term := c.raft.CurrentTerm()
+	if c.barrierTerm.Load() != term {
+		// A new leader may still be applying entries of earlier terms.
+		if err := c.raft.Barrier(c.cfg.ApplyTimeout).Error(); err != nil {
+			return readErr(mapRaftErr(err, ""))
+		}
+		c.barrierTerm.Store(term)
+	}
+	if err := c.raft.VerifyLeader().Error(); err != nil {
+		return readErr(mapRaftErr(err, ""))
+	}
+	return nil
+}
+
+// readErr adjusts a mapped Raft error for reads, which have no side effects
+// and can always be retried on the new leader.
+func readErr(e *command.Error) *command.Error {
+	if e != nil && e.Kind == command.ErrResultUnknown {
+		return &command.Error{Kind: command.ErrNotLeader, Msg: "node is not the leader"}
+	}
+	return e
+}
+
+// leaderQuery serves a linearizable read for another node. Statements that
+// would write are rejected with the engine's read-only error.
+func (c *Cluster) leaderQuery(ctx context.Context, stmt command.Statement) *reply {
+	if err := c.leaderReadCheck(); err != nil {
+		return &reply{Err: err}
+	}
+	rows, err := c.store.Query(ctx, stmt)
+	if err != nil {
+		return errReply(err)
+	}
+	buf, err := rows.Buffer()
+	if err != nil {
+		return errReply(err)
+	}
+	return &reply{Rows: buf}
+}
+
+// Execute applies a batch atomically on every node. It returns once the
+// batch is committed and applied on the leader and on this node, so a
+// following local read on this node observes it.
+func (c *Cluster) Execute(ctx context.Context, batch *command.Batch) (*command.Response, error) {
+	rep, err := c.route(ctx, &request{Op: opExecute, Batch: batch}, false)
+	if err != nil {
+		return nil, err
+	}
+	c.waitLocal(ctx, rep.Index)
+	return rep.Resp, nil
+}
+
+// waitLocal waits for the local database to reach index. It gives up
+// silently after the apply timeout: the write is committed regardless.
+func (c *Cluster) waitLocal(ctx context.Context, index uint64) {
+	if index == 0 || c.fsm.AppliedIndex() >= index {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.ApplyTimeout)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	_ = c.fsm.WaitApplied(ctx, index)
+}
+
+// Query runs a single statement and returns its rows. With linearizable
+// false the statement is served from the local database, which may lag
+// slightly behind the leader. With linearizable true the result reflects
+// every write acknowledged before the call. A statement that modifies the
+// database (such as INSERT ... RETURNING) is replicated like any write.
+func (c *Cluster) Query(ctx context.Context, stmt command.Statement, linearizable bool) (Rows, error) {
+	if c.closed.Load() {
+		return nil, errClosed
+	}
+	if linearizable {
+		return c.queryLinearizable(ctx, stmt)
+	}
+	rows, err := c.store.Query(ctx, stmt)
+	switch {
+	case err == nil:
+		return rows, nil
+	case store.IsReadOnly(err):
+		return c.queryAsWrite(ctx, stmt)
+	default:
+		return nil, err
+	}
+}
+
+func (c *Cluster) queryLinearizable(ctx context.Context, stmt command.Statement) (Rows, error) {
+	// On the leader the rows can be streamed instead of buffered.
+	if c.IsLeader() {
+		if cerr := c.leaderReadCheck(); cerr == nil {
+			rows, err := c.store.Query(ctx, stmt)
+			switch {
+			case err == nil:
+				return rows, nil
+			case store.IsReadOnly(err):
+				return c.queryAsWrite(ctx, stmt)
+			default:
+				return nil, err
+			}
+		} else if !isNotLeader(cerr) {
+			return nil, cerr
+		}
+	}
+	rep, err := c.route(ctx, &request{Op: opQuery, Stmt: stmt}, true)
+	switch {
+	case err == nil:
+		return newBufferedRows(rep.Rows), nil
+	case store.IsReadOnly(err):
+		return c.queryAsWrite(ctx, stmt)
+	default:
+		return nil, err
+	}
+}
+
+// queryAsWrite replicates a row-returning statement that modifies data.
+func (c *Cluster) queryAsWrite(ctx context.Context, stmt command.Statement) (Rows, error) {
+	stmt.Query = true
+	resp, err := c.Execute(ctx, &command.Batch{Statements: []command.Statement{stmt}})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Results) != 1 {
+		return nil, command.Errorf(command.ErrInternal, "expected one result, got %d", len(resp.Results))
+	}
+	return newBufferedRows(resp.Results[0].Rows), nil
+}

@@ -1,0 +1,7 @@
+# Build output
+/bin/
+*.test
+*.out
+
+# Local data directories created by examples
+/data/
