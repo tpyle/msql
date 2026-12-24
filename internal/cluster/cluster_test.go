@@ -944,6 +944,54 @@ func TestRestartWithNewAddress(t *testing.T) {
 	}
 }
 
+// TestReturnAfterLeave covers a node that left the cluster and later comes
+// back with the data directory it had when it left, as happens when a
+// deployment is scaled down and up again while keeping its volumes.
+func TestReturnAfterLeave(t *testing.T) {
+	nodes := startCluster(t, 3)
+	exec(t, nodes[0], "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	dir, addr := t.TempDir(), freeAddr(t)
+	cfg := func() Config {
+		c := testConfig("returning")
+		c.InMemory = false
+		c.DataDir = dir
+		c.BindAddr = addr
+		for _, n := range nodes {
+			c.Join = append(c.Join, n.Addr())
+		}
+		return c
+	}
+	first := start(t, cfg())
+	exec(t, first, "INSERT INTO t VALUES(1)")
+	if err := first.Leave(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "three members after the leave", func() bool {
+		m, err := nodes[0].Members()
+		return err == nil && len(m) == 3
+	})
+	// The cluster moves on while the node is away.
+	exec(t, nodes[1], "INSERT INTO t VALUES(2)")
+
+	back := start(t, cfg())
+	eventually(t, "the node to be a member again", func() bool {
+		m, err := nodes[0].Members()
+		return err == nil && len(m) == 4
+	})
+	eventually(t, "the node to catch up", func() bool { return back.AppliedIndex() >= nodes[0].AppliedIndex() })
+	if got := count(t, back, "t"); got != 2 {
+		t.Fatalf("returning node has %d rows", got)
+	}
+	exec(t, back, "INSERT INTO t VALUES(3)")
+	if got := query(t, nodes[2], true, "SELECT count(*) FROM t")[0][0]; got != int64(3) {
+		t.Fatalf("got %v", got)
+	}
+	// It did not disturb the existing leader's cluster on the way in.
+	if m, err := back.Members(); err != nil || len(m) != 4 {
+		t.Fatalf("members seen by the returning node: %+v %v", m, err)
+	}
+}
+
 // TestSameAddressDifferentID covers a replacement instance that reuses the
 // address of a member that is gone.
 func TestSameAddressDifferentID(t *testing.T) {

@@ -14,6 +14,7 @@ SQLite database and exposes it as a standard `*sql.DB`.
   read sees, how transactions behave, which errors to handle.
 - [Limitations](Limitations.md): what msql does not do.
 - [Operations](Operations.md): sizing, security, storage, logging.
+- [Kubernetes](Kubernetes.md): requirements for running in a StatefulSet.
 
 ## How it works
 

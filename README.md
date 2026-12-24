@@ -71,6 +71,7 @@ The [wiki](wiki/Home.md) covers these in detail.
 - [Transactions and consistency](wiki/Transactions-and-Consistency.md)
 - [Limitations](wiki/Limitations.md)
 - [Operations](wiki/Operations.md)
+- [Running in a Kubernetes StatefulSet](wiki/Kubernetes.md)
 
 Runnable programs are in [examples/](examples):
 

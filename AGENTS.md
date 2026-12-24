@@ -48,6 +48,9 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 - A restarted node waits in `Cluster.waitReplayed` (bounded, 10s) until its
   on-disk log has been re-applied, because committed entries are only
   applied after contact with a leader.
+- Orchestrator integration (for example choosing `Leave` or `Close` on
+  shutdown in Kubernetes) deliberately lives outside this module;
+  `wiki/Kubernetes.md` lists what such a layer must do.
 - Query classification: there is no parser. A query runs on a
   `query_only` connection first; a read-only error (SQLite code 8) means it
   is a write and it is re-routed through Raft.
