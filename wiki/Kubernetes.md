@@ -5,6 +5,11 @@ StatefulSet can be done by the application, or by a small library layered
 on top, using the public API. This page lists what such a layer has to take
 care of.
 
+[kmsql](https://github.com/tpyle/kmsql) is such a library: it implements
+everything on this page behind one `Open` and one `Shutdown` call. Read on
+if you want to build the integration yourself or understand what kmsql
+does.
+
 ## What msql provides
 
 | Need | API |
@@ -59,6 +64,15 @@ to become ready in the first place.
 
 Both are ignored by pods that already have state, so the same configuration
 serves first start and every restart.
+
+One case needs care: if pod 0 loses its volume while the other pods keep
+running, it starts without state and `WithBootstrap` makes it create a
+second cluster. A layer that wants to survive this must let pod 0 try to
+join first and bootstrap only when it has evidence that no cluster exists,
+for example that no other pod of the StatefulSet is ready. Waiting a fixed
+time is not sufficient evidence: after a pod is replaced, cluster DNS can
+serve its old address, or none, for tens of seconds, and the leader cannot
+reach the new pod until then.
 
 ### Start order and readiness
 

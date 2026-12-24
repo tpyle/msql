@@ -71,7 +71,7 @@ The [wiki](wiki/Home.md) covers these in detail.
 - [Transactions and consistency](wiki/Transactions-and-Consistency.md)
 - [Limitations](wiki/Limitations.md)
 - [Operations](wiki/Operations.md)
-- [Running in a Kubernetes StatefulSet](wiki/Kubernetes.md)
+- [Running in a Kubernetes StatefulSet](wiki/Kubernetes.md) (or use [kmsql](https://github.com/tpyle/kmsql), which does it for you)
 
 Runnable programs are in [examples/](examples):
 
