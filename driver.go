@@ -176,7 +176,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err != nil {
 		return nil, convertErr(err)
 	}
-	return &rows{r: r, buf: make([]any, len(r.Columns()))}, nil
+	return newRows(r), nil
 }
 
 // tx implements driver.Tx.
@@ -261,6 +261,50 @@ func (r result) RowsAffected() (int64, error) { return r.r.RowsAffected, nil }
 type rows struct {
 	r   cluster.Rows
 	buf []any
+}
+
+// newRows wraps a result set. One read from the local database can store
+// its columns directly into the program's destinations and is returned as
+// a scanRows; database/sql detects that capability from the type.
+func newRows(r cluster.Rows) driver.Rows {
+	if cs, ok := r.(cluster.ColumnScanner); ok && cs.CanScan() {
+		return &scanRows{rows: rows{r: r}, cs: cs}
+	}
+	return &rows{r: r, buf: make([]any, len(r.Columns()))}
+}
+
+// scanRows is a result set whose columns are stored directly into the
+// destinations passed to Scan, without an intermediate driver.Value.
+type scanRows struct {
+	rows
+	cs cluster.ColumnScanner
+}
+
+var _ driver.RowsColumnScanner = (*scanRows)(nil)
+
+// Next implements driver.Rows. database/sql calls NextRow and ScanColumn
+// instead; Next serves callers that use the driver directly.
+func (r *scanRows) Next(dest []driver.Value) error {
+	if r.buf == nil {
+		r.buf = make([]any, len(r.r.Columns()))
+	}
+	return r.rows.Next(dest)
+}
+
+// NextRow implements driver.RowsColumnScanner.
+func (r *scanRows) NextRow() error {
+	if err := r.cs.NextRow(); err != nil {
+		if err == io.EOF {
+			return io.EOF
+		}
+		return convertErr(err)
+	}
+	return nil
+}
+
+// ScanColumn implements driver.RowsColumnScanner.
+func (r *scanRows) ScanColumn(scanCtx driver.ScanContext, index int, dest any) error {
+	return convertErr(r.cs.ScanColumn(scanCtx, index, dest))
 }
 
 var _ driver.RowsColumnTypeDatabaseTypeName = (*rows)(nil)

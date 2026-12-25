@@ -10,6 +10,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -38,14 +39,14 @@ type handles struct {
 	// transaction sessions are strictly serialized.
 	write *sql.DB
 	// read serves queries on connections that refuse writes.
-	read *sql.DB
+	read *connPool
 	// aux is used for snapshots so they never wait for the write connection.
 	aux *sql.DB
 }
 
 func (h *handles) close() {
 	_ = h.write.Close()
-	_ = h.read.Close()
+	h.read.close()
 	_ = h.aux.Close()
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		_ = os.Remove(h.path + suffix)
@@ -122,13 +123,9 @@ func openHandles(path string) (*handles, error) {
 		_ = h.write.Close()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	if h.read, err = sql.Open("sqlite", dsn(path, true)); err != nil {
-		_ = h.write.Close()
-		return nil, err
-	}
+	h.read = newConnPool(h.write.Driver(), dsn(path, true))
 	if h.aux, err = sql.Open("sqlite", dsn(path, false)); err != nil {
 		_ = h.write.Close()
-		_ = h.read.Close()
 		return nil, err
 	}
 	h.aux.SetMaxOpenConns(1)
@@ -199,93 +196,45 @@ type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// Rows streams a result set from the local database.
-type Rows struct {
-	rows  *sql.Rows
-	cols  []string
-	types []string
-	ptrs  []any
-	vals  []any
-}
-
-func newRows(rows *sql.Rows) (*Rows, error) {
-	cols, err := rows.Columns()
-	if err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	r := &Rows{rows: rows, cols: cols, types: make([]string, len(cols))}
-	if cts, err := rows.ColumnTypes(); err == nil {
-		for i, ct := range cts {
-			r.types[i] = ct.DatabaseTypeName()
-		}
-	}
-	r.vals = make([]any, len(cols))
-	r.ptrs = make([]any, len(cols))
-	for i := range r.vals {
-		r.ptrs[i] = &r.vals[i]
-	}
-	return r, nil
-}
-
-// Columns returns the column names.
-func (r *Rows) Columns() []string { return r.cols }
-
-// DeclTypes returns the declared type of each column, or an empty string
-// when the column is an expression.
-func (r *Rows) DeclTypes() []string { return r.types }
-
-// Next copies the next row into dest. It returns io.EOF after the last row.
-func (r *Rows) Next(dest []any) error {
-	if !r.rows.Next() {
-		if err := r.rows.Err(); err != nil {
-			return toError(err)
-		}
-		return io.EOF
-	}
-	if err := r.rows.Scan(r.ptrs...); err != nil {
-		return toError(err)
-	}
-	copy(dest, r.vals)
-	return nil
-}
-
-// Close releases the result set.
-func (r *Rows) Close() error { return r.rows.Close() }
-
-// Buffer drains the result set into memory and closes it.
-func (r *Rows) Buffer() (*command.Rows, error) {
-	defer func() { _ = r.Close() }()
-	out := &command.Rows{Columns: r.cols, DeclTypes: r.types}
-	row := make([]any, len(r.cols))
-	for {
-		err := r.Next(row)
-		if err == io.EOF {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		vals := make([]command.Value, len(row))
-		for i, v := range row {
-			if vals[i], err = command.ToValue(v); err != nil {
-				return nil, toError(err)
-			}
-		}
-		out.Data = append(out.Data, vals)
-	}
-}
-
-func query(ctx context.Context, q querier, stmt command.Statement) (*Rows, error) {
+// bufferQuery runs a statement through database/sql, which the write
+// connection uses, and buffers its rows.
+func bufferQuery(ctx context.Context, q querier, stmt command.Statement) (*command.Rows, error) {
 	rows, err := q.QueryContext(ctx, stmt.SQL, toArgs(stmt)...)
 	if err != nil {
 		return nil, toError(err)
 	}
-	r, err := newRows(rows)
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
 	if err != nil {
 		return nil, toError(err)
 	}
-	return r, nil
+	out := &command.Rows{Columns: cols, DeclTypes: make([]string, len(cols))}
+	if cts, err := rows.ColumnTypes(); err == nil {
+		for i, ct := range cts {
+			out.DeclTypes[i] = ct.DatabaseTypeName()
+		}
+	}
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, toError(err)
+		}
+		row := make([]command.Value, len(vals))
+		for i, v := range vals {
+			if row[i], err = command.ToValue(v); err != nil {
+				return nil, toError(err)
+			}
+		}
+		out.Data = append(out.Data, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, toError(err)
+	}
+	return out, nil
 }
 
 // Query runs a statement on a read-only connection and streams its rows.
@@ -296,7 +245,11 @@ func (s *Store) Query(ctx context.Context, stmt command.Statement) (*Rows, error
 	if err != nil {
 		return nil, err
 	}
-	return query(ctx, h.read, stmt)
+	c, err := h.read.get()
+	if err != nil {
+		return nil, toError(err)
+	}
+	return queryConn(ctx, c, stmt, func(healthy bool) { h.read.put(c, healthy) })
 }
 
 // Session is an open write transaction on the single write connection. While
@@ -416,11 +369,7 @@ func (s *Session) Query(ctx context.Context, stmt command.Statement, allowWrite 
 }
 
 func (s *Session) query(ctx context.Context, stmt command.Statement) (*command.Rows, error) {
-	r, err := query(ctx, s.conn, stmt)
-	if err != nil {
-		return nil, err
-	}
-	return r.Buffer()
+	return bufferQuery(ctx, s.conn, stmt)
 }
 
 // Rollback discards the transaction and releases the write connection. It
@@ -488,11 +437,8 @@ func standalone(sql string) bool {
 func (s *Store) applyOne(ctx context.Context, h *handles, stmt command.Statement) *command.Response {
 	var sr command.StatementResult
 	if stmt.Query {
-		r, err := query(ctx, h.write, stmt)
-		if err != nil {
-			return &command.Response{Err: toError(err)}
-		}
-		if sr.Rows, err = r.Buffer(); err != nil {
+		var err error
+		if sr.Rows, err = bufferQuery(ctx, h.write, stmt); err != nil {
 			return &command.Response{Err: toError(err)}
 		}
 	} else {
@@ -545,7 +491,8 @@ func (s *Store) Apply(batch *command.Batch) *command.Response {
 // state of the local database.
 type ReadSession struct {
 	mu   sync.Mutex
-	tx   *sql.Tx
+	pool *connPool
+	conn driver.Conn
 	done bool
 }
 
@@ -555,11 +502,15 @@ func (s *Store) BeginRead(ctx context.Context) (*ReadSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	tx, err := h.read.BeginTx(ctx, nil)
+	c, err := h.read.get()
 	if err != nil {
 		return nil, toError(err)
 	}
-	return &ReadSession{tx: tx}, nil
+	if err := execConn(ctx, c, "BEGIN"); err != nil {
+		h.read.put(c, false)
+		return nil, toError(err)
+	}
+	return &ReadSession{pool: h.read, conn: c}, nil
 }
 
 // Query runs a statement inside the read-only transaction and buffers its
@@ -570,7 +521,7 @@ func (r *ReadSession) Query(ctx context.Context, stmt command.Statement) (*comma
 	if r.done {
 		return nil, errSessionDone
 	}
-	rows, err := query(ctx, r.tx, stmt)
+	rows, err := queryConn(ctx, r.conn, stmt, func(bool) {})
 	if err != nil {
 		return nil, err
 	}
@@ -585,7 +536,9 @@ func (r *ReadSession) End() error {
 		return nil
 	}
 	r.done = true
-	return asErr(r.tx.Rollback())
+	err := execConn(context.Background(), r.conn, "ROLLBACK")
+	r.pool.put(r.conn, err == nil)
+	return asErr(err)
 }
 
 // Snapshot writes a consistent copy of the database to a new file at path.

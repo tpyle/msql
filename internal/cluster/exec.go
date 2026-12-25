@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"database/sql/driver"
 	"io"
 	"time"
 
@@ -22,6 +23,20 @@ type Rows interface {
 	Next(dest []any) error
 	// Close releases the result set.
 	Close() error
+}
+
+// ColumnScanner is implemented by result sets that can store a column
+// directly into a destination of the caller's choice, which is cheaper than
+// producing an intermediate value for every column with Next. A result set
+// is read either with Next or with NextRow and ScanColumn, never both.
+type ColumnScanner interface {
+	// CanScan reports whether NextRow and ScanColumn may be used.
+	CanScan() bool
+	// NextRow advances to the next row and returns io.EOF after the last.
+	NextRow() error
+	// ScanColumn stores the column at index of the current row in the
+	// value dest points to, converting it as database/sql would.
+	ScanColumn(scanCtx driver.ScanContext, index int, dest any) error
 }
 
 // bufferedRows iterates over a result set held in memory.
