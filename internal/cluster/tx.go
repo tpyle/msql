@@ -58,10 +58,11 @@ func (c *Cluster) beginLeaderTx(ctx context.Context) (*leaderTx, *command.Error)
 	if c.raft.State() != raft.Leader {
 		return fail(c.notLeader())
 	}
-	// Make sure the local database contains every committed write before
-	// the transaction starts reading from it.
-	if err := c.raft.Barrier(c.cfg.ApplyTimeout).Error(); err != nil {
-		return fail(readErr(mapRaftErr(err, "")))
+	// Make sure this node still leads and that its database contains every
+	// committed write before the transaction starts reading from it. With
+	// the write lock held no write of this term is still in flight.
+	if err := c.leaderReadCheck(); err != nil {
+		return fail(err)
 	}
 	sess, err := c.store.Begin(ctx)
 	if err != nil {
@@ -277,7 +278,7 @@ func (r *remoteTx) Commit(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.c.waitLocal(ctx, rep.Index)
+	r.c.noteWrite(rep.Index)
 	return nil
 }
 
@@ -322,6 +323,7 @@ func (c *Cluster) Begin(ctx context.Context, localReadOnly bool) (Tx, error) {
 		return nil, errClosed
 	}
 	if localReadOnly {
+		c.awaitWrites(ctx)
 		sess, err := c.store.BeginRead(ctx)
 		if err != nil {
 			return nil, err

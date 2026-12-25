@@ -69,6 +69,34 @@ Restarting the leader causes a short pause in writes while a new leader is
 elected; writes issued in that window wait up to `WithApplyTimeout` and then
 proceed on the new leader.
 
+Releases can change the protocol spoken between nodes. Nodes with
+different protocol versions refuse each other's connections rather than
+risk applying writes differently, so such an upgrade cannot be done one
+node at a time: stop all nodes, then start them with the new version. Data
+directories written by older versions remain readable. The protocol changed
+after v0.1.0.
+
+## Performance
+
+Run `go test -run xxx -bench . -benchtime 1s .` for figures on your
+hardware. What to expect:
+
+- **Local reads** cost about what SQLite costs: a few microseconds for a
+  lookup by primary key.
+- **Writes are bounded by the disk.** Every write waits until the Raft log
+  is synced to disk on a majority of nodes, so a single client writing one
+  statement at a time gets roughly one write per sync on one node and half
+  that on three. Concurrent writes share a sync: throughput grows almost
+  linearly with the number of concurrent clients until the CPU is the
+  limit, which is at tens of thousands of writes per second.
+- **Group statements.** Several statements in one `Exec` or one transaction
+  are one log entry and one sync.
+- **A linearizable read** costs a round trip from the leader to a majority,
+  and one more hop when issued on a follower.
+- **A transaction** started on a follower sends every statement to the
+  leader. Prefer single `Exec` calls with several statements where the
+  logic allows it.
+
 ## Scaling down
 
 Call `Leave` on instances that are being removed (handle `SIGTERM`

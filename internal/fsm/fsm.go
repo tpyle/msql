@@ -40,8 +40,10 @@ type FSM struct {
 	tmpDir string
 	seq    atomic.Uint64
 
+	// applied is written with mu held, so that waiters cannot miss a wake,
+	// and read without it.
+	applied atomic.Uint64
 	mu      sync.Mutex
-	applied uint64
 	wake    chan struct{}
 }
 
@@ -68,8 +70,8 @@ func (f *FSM) Apply(l *raft.Log) any {
 
 func (f *FSM) setApplied(index uint64) {
 	f.mu.Lock()
-	if index > f.applied {
-		f.applied = index
+	if index > f.applied.Load() {
+		f.applied.Store(index)
 	}
 	close(f.wake)
 	f.wake = make(chan struct{})
@@ -78,18 +80,17 @@ func (f *FSM) setApplied(index uint64) {
 
 // AppliedIndex returns the log index of the last batch applied to the
 // database.
-func (f *FSM) AppliedIndex() uint64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.applied
-}
+func (f *FSM) AppliedIndex() uint64 { return f.applied.Load() }
 
 // WaitApplied blocks until the batch at the given log index has been
 // applied locally or ctx is done.
 func (f *FSM) WaitApplied(ctx context.Context, index uint64) error {
 	for {
+		if f.applied.Load() >= index {
+			return nil
+		}
 		f.mu.Lock()
-		applied, wake := f.applied, f.wake
+		applied, wake := f.applied.Load(), f.wake
 		f.mu.Unlock()
 		if applied >= index {
 			return nil
@@ -130,7 +131,7 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 		return err
 	}
 	f.mu.Lock()
-	f.applied = binary.BigEndian.Uint64(header[4:])
+	f.applied.Store(binary.BigEndian.Uint64(header[4:]))
 	close(f.wake)
 	f.wake = make(chan struct{})
 	f.mu.Unlock()

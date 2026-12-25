@@ -249,15 +249,84 @@ func (c *Cluster) leaderQuery(ctx context.Context, stmt command.Statement) *repl
 }
 
 // Execute applies a batch atomically on every node. It returns once the
-// batch is committed and applied on the leader and on this node, so a
-// following local read on this node observes it.
+// batch is committed and applied on the leader. A following local read on
+// this node still observes it, because local reads wait for the writes
+// acknowledged on this node (see noteWrite).
 func (c *Cluster) Execute(ctx context.Context, batch *command.Batch) (*command.Response, error) {
 	rep, err := c.route(ctx, &request{Op: opExecute, Batch: batch}, false)
 	if err != nil {
 		return nil, err
 	}
-	c.waitLocal(ctx, rep.Index)
+	c.noteWrite(rep.Index)
 	return rep.Resp, nil
+}
+
+// noteWrite records that a write at the given log index was acknowledged
+// to a caller on this node. A follower applies a committed entry only when
+// the leader's next message tells it about the commit, which can take
+// several tens of milliseconds when no other write follows. Waiting for
+// that in the write path would add the delay to every write. Instead the
+// reads that need the write deal with it: a query is served by the leader
+// while this node is behind (freshRead), and a read-only transaction waits
+// (awaitWrites).
+func (c *Cluster) noteWrite(index uint64) {
+	for {
+		cur := c.writeIndex.Load()
+		if index <= cur || c.writeIndex.CompareAndSwap(cur, index) {
+			return
+		}
+	}
+}
+
+// pendingWrite returns the log index of a write acknowledged on this node
+// that the local database does not contain yet, or zero.
+func (c *Cluster) pendingWrite() uint64 {
+	index := c.writeIndex.Load()
+	if index == 0 || c.fsm.AppliedIndex() >= index {
+		return 0
+	}
+	return index
+}
+
+// awaitWrites blocks until the local database contains every write
+// acknowledged on this node, which gives local reads read-your-writes
+// consistency.
+//
+// The wait is bounded by the apply timeout. It can only last that long
+// when the leader failed right after acknowledging a write and no new
+// leader has taken over. The write is then given up on, so that later
+// reads are served from the local database without waiting; they observe
+// the write once a leader is back.
+func (c *Cluster) awaitWrites(ctx context.Context) {
+	index := c.pendingWrite()
+	if index == 0 {
+		return
+	}
+	c.waitLocal(ctx, index)
+	if c.fsm.AppliedIndex() < index && ctx.Err() == nil {
+		c.writeIndex.CompareAndSwap(index, 0)
+	}
+}
+
+// freshRead serves a query while the local database is behind a write
+// acknowledged on this node. The leader has applied that write, so it is
+// asked instead, which takes one round trip rather than the wait for the
+// local database to catch up. done is false when the leader could not
+// answer; the local database has then been waited for and the caller reads
+// from it.
+func (c *Cluster) freshRead(ctx context.Context, stmt command.Statement) (rows Rows, done bool, err error) {
+	rep, err := c.route(ctx, &request{Op: opQuery, Stmt: stmt}, true)
+	switch {
+	case err == nil:
+		return newBufferedRows(rep.Rows), true, nil
+	case store.IsReadOnly(err):
+		rows, err = c.queryAsWrite(ctx, stmt)
+		return rows, true, err
+	case command.IsKind(err, command.ErrSQL):
+		return nil, true, err
+	}
+	c.awaitWrites(ctx)
+	return nil, false, nil
 }
 
 // waitLocal waits for the local database to reach index. It gives up
@@ -284,6 +353,11 @@ func (c *Cluster) Query(ctx context.Context, stmt command.Statement, linearizabl
 	}
 	if linearizable {
 		return c.queryLinearizable(ctx, stmt)
+	}
+	if c.pendingWrite() != 0 {
+		if rows, done, err := c.freshRead(ctx, stmt); done {
+			return rows, err
+		}
 	}
 	rows, err := c.store.Query(ctx, stmt)
 	switch {

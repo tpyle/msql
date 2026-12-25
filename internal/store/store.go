@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"modernc.org/sqlite"
@@ -101,6 +102,9 @@ func dsn(path string, readOnly bool) string {
 	q.Add("_pragma", "busy_timeout(10000)")
 	if readOnly {
 		q.Add("_pragma", "query_only(ON)")
+	}
+	if exclusiveVFS != "" {
+		q.Set("vfs", exclusiveVFS)
 	}
 	q.Set("_time_format", "sqlite")
 	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?" + q.Encode()
@@ -448,10 +452,71 @@ func asErr(err error) error {
 	return nil
 }
 
+// standalone reports whether sql is certain to be one plain data
+// modification statement. Such a statement is atomic by itself, so it can
+// run without an enclosing transaction. The test is deliberately narrow:
+// anything it does not recognise is run inside a transaction.
+//
+// A string without a semicolon holds at most one statement. The leading
+// keyword is restricted because some statements change the transaction
+// state of the connection instead of data (SAVEPOINT, for example, opens a
+// transaction when none is active).
+func standalone(sql string) bool {
+	i := 0
+	for i < len(sql) && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r') {
+		i++
+	}
+	start := i
+	for i < len(sql) && isIdentPart(sql[i]) {
+		i++
+	}
+	switch word := sql[start:i]; {
+	case strings.EqualFold(word, "INSERT"), strings.EqualFold(word, "UPDATE"),
+		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "REPLACE"):
+	default:
+		return false
+	}
+	if semi := strings.IndexByte(sql, ';'); semi >= 0 {
+		return strings.TrimSpace(sql[semi+1:]) == ""
+	}
+	return true
+}
+
+// applyOne executes a batch consisting of a single standalone statement
+// without the three round trips to the engine that an explicit transaction
+// costs.
+func (s *Store) applyOne(ctx context.Context, h *handles, stmt command.Statement) *command.Response {
+	var sr command.StatementResult
+	if stmt.Query {
+		r, err := query(ctx, h.write, stmt)
+		if err != nil {
+			return &command.Response{Err: toError(err)}
+		}
+		if sr.Rows, err = r.Buffer(); err != nil {
+			return &command.Response{Err: toError(err)}
+		}
+	} else {
+		res, err := h.write.ExecContext(ctx, stmt.SQL, toArgs(stmt)...)
+		if err != nil {
+			return &command.Response{Err: toError(err)}
+		}
+		sr.Result.LastInsertID, _ = res.LastInsertId()
+		sr.Result.RowsAffected, _ = res.RowsAffected()
+	}
+	return &command.Response{Results: []command.StatementResult{sr}}
+}
+
 // Apply executes a batch atomically on the write connection. A failing
 // statement rolls the whole batch back and is reported in the response.
 func (s *Store) Apply(batch *command.Batch) *command.Response {
 	ctx := context.Background()
+	if len(batch.Statements) == 1 && standalone(batch.Statements[0].SQL) {
+		h, err := s.handles()
+		if err != nil {
+			return &command.Response{Err: toError(err)}
+		}
+		return s.applyOne(ctx, h, batch.Statements[0])
+	}
 	sess, err := s.Begin(ctx)
 	if err != nil {
 		return &command.Response{Err: toError(err)}

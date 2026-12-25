@@ -142,6 +142,9 @@ type Cluster struct {
 	// barrierTerm is the Raft term for which this node, as leader, is known
 	// to have applied every entry of earlier terms.
 	barrierTerm atomic.Uint64
+	// writeIndex is the highest log index of a write acknowledged to a
+	// caller on this node. Local reads wait for it; see noteWrite.
+	writeIndex atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc

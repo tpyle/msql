@@ -5,11 +5,20 @@
 `Exec` (and any statement that modifies data, including `INSERT ...
 RETURNING` issued through `Query`) is replicated. The call returns after
 
-1. a majority of voters has stored the write,
-2. the leader has applied it, and
-3. the node you called has applied it to its own database.
+1. a majority of voters has stored the write, and
+2. the leader has applied it.
 
-Point 3 means a node always reads its own writes, even with local reads.
+A node always reads its own writes, even with local reads. A follower
+applies a write slightly after the leader has acknowledged it, so until it
+has caught up with a write made through it, its queries are answered by
+the leader and its read-only transactions wait. Neither is visible to the
+program except as a slightly slower read.
+
+There is one exception. If the leader fails right after acknowledging a
+write and no new leader can be elected, the node that issued the write
+cannot learn that it was committed. Its first read waits for
+`WithApplyTimeout`; reads after that are served from the local database
+without the write, until a leader is back.
 
 Several statements in one `Exec`, separated by semicolons, are applied
 atomically.

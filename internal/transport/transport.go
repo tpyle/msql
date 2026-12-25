@@ -31,7 +31,7 @@ const (
 )
 
 const (
-	protocolVersion byte = 1
+	protocolVersion byte = 2
 	nonceSize            = 32
 	macSize              = sha256.Size
 	statusOK        byte = 0
