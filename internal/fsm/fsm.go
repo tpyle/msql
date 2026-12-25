@@ -23,6 +23,8 @@ import (
 type Store interface {
 	// Apply executes a batch atomically.
 	Apply(batch *command.Batch) *command.Response
+	// ApplyAll executes batches in order, each atomically.
+	ApplyAll(batches []*command.Batch) []*command.Response
 	// Snapshot writes a copy of the database to a new file at path.
 	Snapshot(path string) error
 	// Restore replaces the database with the copy read from r.
@@ -66,6 +68,43 @@ func (f *FSM) Apply(l *raft.Log) any {
 	resp.Index = l.Index
 	f.setApplied(l.Index)
 	return resp
+}
+
+// ApplyBatch implements raft.BatchingFSM: Raft hands over all entries that
+// were committed together, and the store applies them at a lower cost than
+// one at a time. The value returned for a command is a *command.Response.
+// The applied index advances once, after the whole batch.
+func (f *FSM) ApplyBatch(logs []*raft.Log) []any {
+	out := make([]any, len(logs))
+	if len(logs) == 0 {
+		return out
+	}
+	resps := make([]*command.Response, len(logs))
+	batches := make([]*command.Batch, 0, len(logs))
+	at := make([]int, 0, len(logs))
+	for i, l := range logs {
+		if l.Type != raft.LogCommand {
+			continue
+		}
+		batch, err := command.DecodeBatch(l.Data)
+		if err != nil {
+			resps[i] = &command.Response{Err: command.AsError(err)}
+			continue
+		}
+		batches = append(batches, batch)
+		at = append(at, i)
+	}
+	for k, resp := range f.store.ApplyAll(batches) {
+		resps[at[k]] = resp
+	}
+	for i, resp := range resps {
+		if resp != nil {
+			resp.Index = logs[i].Index
+			out[i] = resp
+		}
+	}
+	f.setApplied(logs[len(logs)-1].Index)
+	return out
 }
 
 func (f *FSM) setApplied(index uint64) {

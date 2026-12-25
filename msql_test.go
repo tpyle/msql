@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -905,5 +908,121 @@ func TestRowsTypeSelection(t *testing.T) {
 	}
 	if err := r.Next(dest); err != io.EOF {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// TestNodesStayIdenticalUnderConflicts writes through every node at once
+// with statements that fail in all the ways the store treats specially
+// when it applies several log entries in one database transaction: plain
+// constraint failures, failures inside multi statement transactions, and
+// statements that roll back the whole transaction. How entries are grouped
+// differs between nodes, the resulting data must not.
+func TestNodesStayIdenticalUnderConflicts(t *testing.T) {
+	nodes := openCluster(t, 3)
+	db := nodes[0].DB()
+	mustExec(t, db, "CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+	mustExec(t, db, "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id), n INTEGER CHECK(n >= 0))")
+	mustExec(t, db, "CREATE TABLE log(id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT)")
+	mustExec(t, db, "CREATE TRIGGER c_boom AFTER INSERT ON c WHEN new.n = 99 BEGIN SELECT RAISE(ROLLBACK, 'boom'); END")
+	mustExec(t, db, "CREATE TRIGGER c_log AFTER INSERT ON c BEGIN INSERT INTO log(msg) VALUES('c ' || new.id); END")
+
+	ctx := testCtx(t)
+	const workers, rounds = 24, 60
+	var wg sync.WaitGroup
+	var ok, failed atomic.Int64
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(uint64(w), 3))
+			db := nodes[w%len(nodes)].DB()
+			count := func(err error) {
+				if err != nil {
+					failed.Add(1)
+				} else {
+					ok.Add(1)
+				}
+			}
+			for range rounds {
+				key, id := fmt.Sprintf("k%d", r.IntN(40)), r.IntN(40)+1
+				var err error
+				switch r.IntN(8) {
+				case 0, 1:
+					_, err = db.ExecContext(ctx, "INSERT INTO p(v) VALUES(?)", key)
+				case 2:
+					_, err = db.ExecContext(ctx, "INSERT OR ROLLBACK INTO p(v) VALUES(?)", key)
+				case 3:
+					_, err = db.ExecContext(ctx, "INSERT INTO c(pid, n) VALUES(?, ?)", id, r.IntN(5)-1)
+				case 4:
+					_, err = db.ExecContext(ctx, "INSERT INTO c(pid, n) VALUES(?, 99)", id)
+				case 5:
+					_, err = db.ExecContext(ctx, "UPDATE p SET v = ? WHERE id = ?", key, id)
+				case 6:
+					_, err = db.ExecContext(ctx, "DELETE FROM p WHERE id = ?", id)
+				default:
+					var tx *sql.Tx
+					if tx, err = db.BeginTx(ctx, nil); err != nil {
+						break
+					}
+					if _, err = tx.ExecContext(ctx, "INSERT INTO p(v) VALUES(?)", key); err == nil {
+						_, err = tx.ExecContext(ctx, "INSERT INTO c(pid, n) VALUES(?, 1)", id)
+					}
+					if err != nil {
+						_ = tx.Rollback()
+						break
+					}
+					err = tx.Commit()
+				}
+				count(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok.Load() < 100 || failed.Load() < 100 {
+		t.Fatalf("%d statements succeeded and %d failed; the test needs plenty of both", ok.Load(), failed.Load())
+	}
+
+	dump := func(n *Node) string {
+		var sb strings.Builder
+		for _, q := range []string{
+			"SELECT id, v FROM p ORDER BY id", "SELECT id, pid, n FROM c ORDER BY id",
+			"SELECT id, msg FROM log ORDER BY id", "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+		} {
+			rows, err := n.DB().QueryContext(ctx, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var a, b, c sql.NullString
+				dest := []any{&a, &b, &c}
+				cols, _ := rows.Columns()
+				if err := rows.Scan(dest[:len(cols)]...); err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&sb, "%s|%s|%s\n", a.String, b.String, c.String)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			_ = rows.Close()
+			sb.WriteString("--\n")
+		}
+		return sb.String()
+	}
+	// A marker written last tells when a node has applied everything.
+	mustExec(t, db, "INSERT INTO log(msg) VALUES('end')")
+	want := dump(nodes[0])
+	if !strings.Contains(want, "|end|") {
+		t.Fatal("the leader's copy lacks the final write")
+	}
+	for _, n := range nodes[1:] {
+		deadline := time.Now().Add(10 * time.Second)
+		var got string
+		for got = dump(n); got != want && time.Now().Before(deadline); got = dump(n) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if got != want {
+			t.Fatalf("node %s differs from node %s:\n%s\nversus\n%s", n.ID(), nodes[0].ID(), got, want)
+		}
 	}
 }

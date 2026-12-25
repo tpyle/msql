@@ -10,7 +10,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"modernc.org/sqlite"
 
@@ -35,9 +35,9 @@ var ErrClosed = command.Errorf(command.ErrClosed, "store is closed")
 // handles groups the connection pools opened on one database file.
 type handles struct {
 	path string
-	// write is limited to a single connection so that batches and
+	// write is the single write connection, so that batches and
 	// transaction sessions are strictly serialized.
-	write *sql.DB
+	write *writer
 	// read serves queries on connections that refuse writes.
 	read *connPool
 	// aux is used for snapshots so they never wait for the write connection.
@@ -45,7 +45,7 @@ type handles struct {
 }
 
 func (h *handles) close() {
-	_ = h.write.Close()
+	h.write.close()
 	h.read.close()
 	_ = h.aux.Close()
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -62,6 +62,11 @@ type Store struct {
 	gen    int
 	h      *handles
 	closed bool
+
+	// grouped counts the batches applied in a shared transaction and
+	// regrouped the times a shared transaction was given up.
+	grouped   atomic.Uint64
+	regrouped atomic.Uint64
 }
 
 // Open creates an empty database inside dir, removing database files left
@@ -114,21 +119,20 @@ func dsn(path string, readOnly bool) string {
 func openHandles(path string) (*handles, error) {
 	h := &handles{path: path}
 	var err error
-	if h.write, err = sql.Open("sqlite", dsn(path, false)); err != nil {
-		return nil, err
-	}
-	h.write.SetMaxOpenConns(1)
-	// Touch the database so the file exists in WAL mode before readers open it.
-	if err = h.write.Ping(); err != nil {
-		_ = h.write.Close()
-		return nil, fmt.Errorf("open database: %w", err)
-	}
-	h.read = newConnPool(h.write.Driver(), dsn(path, true))
 	if h.aux, err = sql.Open("sqlite", dsn(path, false)); err != nil {
-		_ = h.write.Close()
 		return nil, err
 	}
 	h.aux.SetMaxOpenConns(1)
+	drv := h.aux.Driver()
+	// Opening the write connection creates the file in WAL mode before any
+	// reader opens it.
+	wc, err := openConn(drv, dsn(path, false), writeStmtCache)
+	if err != nil {
+		_ = h.aux.Close()
+		return nil, fmt.Errorf("open database: %w", toError(err))
+	}
+	h.write = newWriter(wc)
+	h.read = newConnPool(drv, dsn(path, true))
 	return h, nil
 }
 
@@ -179,64 +183,6 @@ func IsReadOnly(err error) bool {
 	return errors.As(err, &ce) && ce.Kind == command.ErrSQL && ce.Code&0xff == sqliteReadOnly
 }
 
-func toArgs(stmt command.Statement) []any {
-	args := make([]any, len(stmt.Args))
-	for i, a := range stmt.Args {
-		if a.Name != "" {
-			args[i] = sql.Named(a.Name, a.Value.Any())
-		} else {
-			args[i] = a.Value.Any()
-		}
-	}
-	return args
-}
-
-// querier is implemented by *sql.DB, *sql.Conn and *sql.Tx.
-type querier interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
-// bufferQuery runs a statement through database/sql, which the write
-// connection uses, and buffers its rows.
-func bufferQuery(ctx context.Context, q querier, stmt command.Statement) (*command.Rows, error) {
-	rows, err := q.QueryContext(ctx, stmt.SQL, toArgs(stmt)...)
-	if err != nil {
-		return nil, toError(err)
-	}
-	defer func() { _ = rows.Close() }()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, toError(err)
-	}
-	out := &command.Rows{Columns: cols, DeclTypes: make([]string, len(cols))}
-	if cts, err := rows.ColumnTypes(); err == nil {
-		for i, ct := range cts {
-			out.DeclTypes[i] = ct.DatabaseTypeName()
-		}
-	}
-	vals := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	for rows.Next() {
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, toError(err)
-		}
-		row := make([]command.Value, len(vals))
-		for i, v := range vals {
-			if row[i], err = command.ToValue(v); err != nil {
-				return nil, toError(err)
-			}
-		}
-		out.Data = append(out.Data, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, toError(err)
-	}
-	return out, nil
-}
-
 // Query runs a statement on a read-only connection and streams its rows.
 // A statement that would modify the database fails with an error for which
 // IsReadOnly returns true, without having changed anything.
@@ -256,7 +202,8 @@ func (s *Store) Query(ctx context.Context, stmt command.Statement) (*Rows, error
 // a Session is open no batch can be applied.
 type Session struct {
 	mu   sync.Mutex
-	conn *sql.Conn
+	w    *writer
+	conn *conn
 	done bool
 }
 
@@ -267,15 +214,15 @@ func (s *Store) Begin(ctx context.Context) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := h.write.Conn(ctx)
+	conn, err := h.write.acquire(ctx)
 	if err != nil {
 		return nil, toError(err)
 	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		_ = conn.Close()
+	if err := conn.run(ctx, "BEGIN IMMEDIATE"); err != nil {
+		h.write.release()
 		return nil, toError(err)
 	}
-	return &Session{conn: conn}, nil
+	return &Session{w: h.write, conn: conn}, nil
 }
 
 var errSessionDone = command.Errorf(command.ErrTxDone, "transaction has already been committed or rolled back")
@@ -308,11 +255,11 @@ func (s *Session) afterError(err error) error {
 		return nil
 	}
 	// BEGIN fails while a transaction is still open.
-	if _, berr := s.conn.ExecContext(context.Background(), "BEGIN"); berr != nil {
+	if berr := s.conn.run(context.Background(), "BEGIN"); berr != nil {
 		return err
 	}
-	_, _ = s.conn.ExecContext(context.Background(), "ROLLBACK")
-	_ = s.conn.Close()
+	_ = s.conn.run(context.Background(), "ROLLBACK")
+	s.w.release()
 	s.done = true
 	e := *toError(err)
 	e.Msg += " (the transaction was rolled back)"
@@ -320,14 +267,7 @@ func (s *Session) afterError(err error) error {
 }
 
 func (s *Session) exec(ctx context.Context, stmt command.Statement) (command.Result, error) {
-	res, err := s.conn.ExecContext(ctx, stmt.SQL, toArgs(stmt)...)
-	if err != nil {
-		return command.Result{}, toError(err)
-	}
-	var out command.Result
-	out.LastInsertID, _ = res.LastInsertId()
-	out.RowsAffected, _ = res.RowsAffected()
-	return out, nil
+	return s.conn.execStmt(ctx, stmt)
 }
 
 // Query runs a statement inside the transaction and buffers its rows. The
@@ -343,11 +283,11 @@ func (s *Session) Query(ctx context.Context, stmt command.Statement, allowWrite 
 	}
 	// Run the statement with writes disabled first: a statement that
 	// succeeds this way is known to be a pure read.
-	if _, err := s.conn.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
+	if err := s.conn.run(ctx, "PRAGMA query_only = ON"); err != nil {
 		return nil, false, toError(err)
 	}
 	rows, err = s.query(ctx, stmt)
-	if _, perr := s.conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA query_only = OFF"); perr != nil {
+	if perr := s.conn.run(context.WithoutCancel(ctx), "PRAGMA query_only = OFF"); perr != nil {
 		return nil, false, toError(perr)
 	}
 	if err == nil {
@@ -369,7 +309,7 @@ func (s *Session) Query(ctx context.Context, stmt command.Statement, allowWrite 
 }
 
 func (s *Session) query(ctx context.Context, stmt command.Statement) (*command.Rows, error) {
-	return bufferQuery(ctx, s.conn, stmt)
+	return s.conn.bufferStmt(ctx, stmt)
 }
 
 // Rollback discards the transaction and releases the write connection. It
@@ -385,10 +325,8 @@ func (s *Session) finish(verb string) error {
 		return nil
 	}
 	s.done = true
-	_, err := s.conn.ExecContext(context.Background(), verb)
-	if cerr := s.conn.Close(); err == nil {
-		err = cerr
-	}
+	err := s.conn.run(context.Background(), verb)
+	s.w.release()
 	return asErr(err)
 }
 
@@ -411,43 +349,31 @@ func asErr(err error) error {
 // state of the connection instead of data (SAVEPOINT, for example, opens a
 // transaction when none is active).
 func standalone(sql string) bool {
-	i := 0
-	for i < len(sql) && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r') {
-		i++
-	}
-	start := i
-	for i < len(sql) && isIdentPart(sql[i]) {
-		i++
-	}
-	switch word := sql[start:i]; {
+	switch word := leadingWord(sql); {
 	case strings.EqualFold(word, "INSERT"), strings.EqualFold(word, "UPDATE"),
 		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "REPLACE"):
-	default:
-		return false
+		return singleStatement(sql)
 	}
-	if semi := strings.IndexByte(sql, ';'); semi >= 0 {
-		return strings.TrimSpace(sql[semi+1:]) == ""
-	}
-	return true
+	return false
 }
 
 // applyOne executes a batch consisting of a single standalone statement
 // without the three round trips to the engine that an explicit transaction
 // costs.
 func (s *Store) applyOne(ctx context.Context, h *handles, stmt command.Statement) *command.Response {
+	c, err := h.write.acquire(ctx)
+	if err != nil {
+		return &command.Response{Err: toError(err)}
+	}
+	defer h.write.release()
 	var sr command.StatementResult
 	if stmt.Query {
-		var err error
-		if sr.Rows, err = bufferQuery(ctx, h.write, stmt); err != nil {
-			return &command.Response{Err: toError(err)}
-		}
+		sr.Rows, err = c.bufferStmt(ctx, stmt)
 	} else {
-		res, err := h.write.ExecContext(ctx, stmt.SQL, toArgs(stmt)...)
-		if err != nil {
-			return &command.Response{Err: toError(err)}
-		}
-		sr.Result.LastInsertID, _ = res.LastInsertId()
-		sr.Result.RowsAffected, _ = res.RowsAffected()
+		sr.Result, err = c.execStmt(ctx, stmt)
+	}
+	if err != nil {
+		return &command.Response{Err: toError(err)}
 	}
 	return &command.Response{Results: []command.StatementResult{sr}}
 }
@@ -462,6 +388,10 @@ func (s *Store) Apply(batch *command.Batch) *command.Response {
 			return &command.Response{Err: toError(err)}
 		}
 		return s.applyOne(ctx, h, batch.Statements[0])
+	}
+	if h, err := s.handles(); err == nil && !plainDML(batch) {
+		// The batch may change the schema.
+		h.write.schemaChanged()
 	}
 	sess, err := s.Begin(ctx)
 	if err != nil {
@@ -487,12 +417,142 @@ func (s *Store) Apply(batch *command.Batch) *command.Response {
 	return resp
 }
 
+// plainDML reports whether every statement of a batch is a standalone data
+// modification statement.
+func plainDML(batch *command.Batch) bool {
+	if len(batch.Statements) == 0 {
+		return false
+	}
+	for _, stmt := range batch.Statements {
+		if !standalone(stmt.SQL) {
+			return false
+		}
+	}
+	return true
+}
+
+// ApplyAll applies batches in order, each atomically, exactly as calling
+// Apply for each would. Consecutive batches of plain data modification
+// statements share one database transaction, which costs far less than a
+// transaction each.
+func (s *Store) ApplyAll(batches []*command.Batch) []*command.Response {
+	out := make([]*command.Response, len(batches))
+	for i := 0; i < len(batches); {
+		j := i
+		for j < len(batches) && plainDML(batches[j]) {
+			j++
+		}
+		if j-i >= 2 {
+			if s.applyGroup(batches[i:j], out[i:j]) {
+				s.grouped.Add(uint64(j - i))
+				i = j
+				continue
+			}
+			s.regrouped.Add(1)
+		}
+		// One batch, a batch that cannot share a transaction, or a group
+		// that has to be applied again one batch at a time.
+		j = max(j, i+1)
+		for ; i < j; i++ {
+			out[i] = s.Apply(batches[i])
+		}
+	}
+	return out
+}
+
+// entrySavepoint brackets a batch of several statements inside a group.
+const entrySavepoint = "msql_entry"
+
+// applyGroup applies batches of plain data modification statements in one
+// database transaction and stores their responses in out. It reports false,
+// having changed nothing, when the result could differ from applying each
+// batch in a transaction of its own; the caller then does that instead.
+//
+// Which batches end up in a group depends on timing and differs between
+// nodes, while the outcome of every batch must not. Inside a shared
+// transaction a failing statement still only undoes itself, and a failing
+// batch is undone through a savepoint, so the outcome is the same with
+// these exceptions, all of which make applyGroup give up:
+//
+//   - A statement that rolls back the whole transaction (ON CONFLICT
+//     ROLLBACK, RAISE(ROLLBACK), a full disk) would undo earlier batches.
+//   - Deferred foreign keys are checked on COMMIT, so a batch could be
+//     judged together with later ones. Groups are not used at all while the
+//     schema declares any.
+//   - COMMIT fails.
+func (s *Store) applyGroup(batches []*command.Batch, out []*command.Response) (ok bool) {
+	ctx := context.Background()
+	h, err := s.handles()
+	if err != nil {
+		return false
+	}
+	c, err := h.write.acquire(ctx)
+	if err != nil {
+		return false
+	}
+	defer h.write.release()
+	if !h.write.groupSafe(ctx) {
+		return false
+	}
+	if err := c.run(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return false
+	}
+	defer func() {
+		if !ok {
+			_ = c.run(ctx, "ROLLBACK")
+		}
+	}()
+	for i, batch := range batches {
+		multi := len(batch.Statements) > 1
+		if multi {
+			if err := c.run(ctx, "SAVEPOINT "+entrySavepoint); err != nil {
+				return false
+			}
+		}
+		resp := &command.Response{Results: make([]command.StatementResult, 0, len(batch.Statements))}
+		for _, stmt := range batch.Statements {
+			var sr command.StatementResult
+			if stmt.Query {
+				sr.Rows, err = c.bufferStmt(ctx, stmt)
+			} else {
+				sr.Result, err = c.execStmt(ctx, stmt)
+			}
+			if err != nil {
+				break
+			}
+			resp.Results = append(resp.Results, sr)
+		}
+		if err != nil {
+			// BEGIN only succeeds when the failure ended the transaction.
+			if c.run(ctx, "BEGIN") == nil {
+				return false
+			}
+			if multi {
+				if c.run(ctx, "ROLLBACK TO "+entrySavepoint) != nil {
+					return false
+				}
+			}
+			resp = &command.Response{Err: toError(err)}
+		}
+		if multi {
+			if err := c.run(ctx, "RELEASE "+entrySavepoint); err != nil {
+				return false
+			}
+		}
+		out[i] = resp
+	}
+	if err := c.run(ctx, "COMMIT"); err != nil {
+		return false
+	}
+	return true
+}
+
 // ReadSession is a read-only transaction that observes a single consistent
 // state of the local database.
 type ReadSession struct {
 	mu   sync.Mutex
 	pool *connPool
-	conn driver.Conn
+	conn *conn
 	done bool
 }
 
@@ -506,7 +566,7 @@ func (s *Store) BeginRead(ctx context.Context) (*ReadSession, error) {
 	if err != nil {
 		return nil, toError(err)
 	}
-	if err := execConn(ctx, c, "BEGIN"); err != nil {
+	if err := c.run(ctx, "BEGIN"); err != nil {
 		h.read.put(c, false)
 		return nil, toError(err)
 	}
@@ -536,7 +596,7 @@ func (r *ReadSession) End() error {
 		return nil
 	}
 	r.done = true
-	err := execConn(context.Background(), r.conn, "ROLLBACK")
+	err := r.conn.run(context.Background(), "ROLLBACK")
 	r.pool.put(r.conn, err == nil)
 	return asErr(err)
 }

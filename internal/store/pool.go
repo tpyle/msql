@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql/driver"
-	"errors"
 	"io"
 	"runtime"
 	"sync"
@@ -12,7 +11,7 @@ import (
 )
 
 // connPool is a pool of read connections held as raw driver connections
-// rather than through database/sql.
+// (see conn) rather than through database/sql.
 //
 // The rows a program reads already pass through database/sql once, on their
 // way from this module's driver to the program. Reading them from SQLite
@@ -31,7 +30,7 @@ type connPool struct {
 	maxIdle int
 
 	mu     sync.Mutex
-	idle   []driver.Conn
+	idle   []*conn
 	closed bool
 }
 
@@ -40,7 +39,7 @@ func newConnPool(drv driver.Driver, dsn string) *connPool {
 }
 
 // get returns an idle connection or opens a new one.
-func (p *connPool) get() (driver.Conn, error) {
+func (p *connPool) get() (*conn, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -53,12 +52,12 @@ func (p *connPool) get() (driver.Conn, error) {
 		return c, nil
 	}
 	p.mu.Unlock()
-	return p.drv.Open(p.dsn)
+	return openConn(p.drv, p.dsn, readStmtCache)
 }
 
 // put returns a connection to the pool. A connection that is not known to
 // be in a clean state is closed instead.
-func (p *connPool) put(c driver.Conn, healthy bool) {
+func (p *connPool) put(c *conn, healthy bool) {
 	p.mu.Lock()
 	if healthy && !p.closed && len(p.idle) < p.maxIdle {
 		p.idle = append(p.idle, c)
@@ -66,7 +65,7 @@ func (p *connPool) put(c driver.Conn, healthy bool) {
 		return
 	}
 	p.mu.Unlock()
-	_ = c.Close()
+	_ = c.close()
 }
 
 // close closes the idle connections. Connections in use are closed when
@@ -77,7 +76,7 @@ func (p *connPool) close() {
 	p.idle, p.closed = nil, true
 	p.mu.Unlock()
 	for _, c := range idle {
-		_ = c.Close()
+		_ = c.close()
 	}
 }
 
@@ -92,17 +91,10 @@ func namedArgs(stmt command.Statement) []driver.NamedValue {
 	return args
 }
 
-var errNoQueryer = errors.New("the database driver does not support direct queries")
-
-// queryConn runs a statement on a driver connection. release is called
-// once when the result set is closed.
-func queryConn(ctx context.Context, c driver.Conn, stmt command.Statement, release func(healthy bool)) (*Rows, error) {
-	q, ok := c.(driver.QueryerContext)
-	if !ok {
-		release(true)
-		return nil, toError(errNoQueryer)
-	}
-	dr, err := q.QueryContext(ctx, stmt.SQL, namedArgs(stmt))
+// queryConn runs a statement on a connection. release is called once when
+// the result set is closed.
+func queryConn(ctx context.Context, c *conn, stmt command.Statement, release func(healthy bool)) (*Rows, error) {
+	dr, err := c.query(ctx, stmt.SQL, namedArgs(stmt))
 	if err != nil {
 		release(true)
 		return nil, toError(err)
@@ -116,16 +108,6 @@ func queryConn(ctx context.Context, c driver.Conn, stmt command.Statement, relea
 		}
 	}
 	return r, nil
-}
-
-// execConn runs a statement that returns no rows on a driver connection.
-func execConn(ctx context.Context, c driver.Conn, sql string) error {
-	e, ok := c.(driver.ExecerContext)
-	if !ok {
-		return errNoQueryer
-	}
-	_, err := e.ExecContext(ctx, sql, nil)
-	return err
 }
 
 // Rows streams a result set from the local database.

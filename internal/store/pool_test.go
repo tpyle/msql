@@ -43,7 +43,7 @@ func TestPoolReusesConnections(t *testing.T) {
 		t.Fatal("an unhealthy connection was pooled")
 	}
 	// No more than maxIdle connections are kept.
-	var conns []driver.Conn
+	var conns []*conn
 	for i := 0; i < p.maxIdle+3; i++ {
 		c, err := p.get()
 		if err != nil {

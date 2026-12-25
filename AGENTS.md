@@ -16,8 +16,8 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `migrations.go` | `Migration`, `WithMigrations` logic, `MigrationsTable`. |
 | `discovery/` | `Discoverer` interface, `Static`, `DNS`, `Func`. No dependency on the rest. |
 | `internal/command/` | Types that cross the Raft log and the wire: `Statement`, `Batch`, `Response`, `Rows`, `Value`, structured `Error` with `ErrKind`. Gob encoded, batch format has a version byte. |
-| `internal/store/` | SQLite wrapper (`modernc.org/sqlite`): `Apply` (atomic batch), `Query` (read-only conn), `Session` (interactive write tx), `ReadSession`, `Snapshot`/`Restore`. `pool.go` is the direct read connection pool and streaming `Rows`. `check.go` is the lexical determinism / unsupported-statement check. |
-| `internal/fsm/` | `raft.FSM` over a `Store` interface; tracks the applied index (`WaitApplied`); snapshot stream = 12 byte header + SQLite file. |
+| `internal/store/` | SQLite wrapper (`modernc.org/sqlite`): `Apply` (atomic batch), `Query` (read-only conn), `Session` (interactive write tx), `ReadSession`, `Snapshot`/`Restore`. `conn.go` is a raw driver connection with a prepared statement cache, and the single write connection (`writer`). `pool.go` is the read connection pool and streaming `Rows`. `check.go` is the lexical determinism / unsupported-statement check. |
+| `internal/fsm/` | `raft.FSM` and `raft.BatchingFSM` over a `Store` interface; tracks the applied index (`WaitApplied`); snapshot stream = 12 byte header + SQLite file. |
 | `internal/transport/` | One TCP listener per node; handshake (mutual HMAC over a shared secret, optional TLS) selects a Raft stream or an RPC stream. Provides the `raft.StreamLayer`. |
 | `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove). |
 | `examples/` | `single`, `cluster` (3 nodes in one process), `migrations`, `kvserver` (multi-process HTTP service), `crud` (REST service with `Dockerfile` and `docker-compose.yml`; build context is the repository root, see `.dockerignore`). |
@@ -78,17 +78,46 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 - The database is opened with SQLite's `unix-excl` VFS on unix: the node is
   the only process using the file, and this removes the locking system
   calls from every transaction.
-- Reads do not go through an inner `database/sql`. `store/pool.go` holds
-  raw SQLite driver connections (`connPool`) and `store.Rows` passes
-  `driver.RowsColumnScanner` (Go 1.27) through `cluster.ColumnScanner` to
-  the root driver's `scanRows`, so a column goes from SQLite straight into
-  the destination given to `Scan`. Rows that arrive from another node are
-  buffered and use the plain `rows` type. `TestDirectScanMatchesBuffered`
-  keeps the two paths producing identical values. The write connection
-  (`Apply`, `Session`) and snapshots still use `database/sql`.
+- Neither reads nor writes go through an inner `database/sql`: the store
+  holds raw SQLite driver connections (`store.conn`). Only snapshots
+  (`handles.aux`) use `database/sql`.
+- Every `store.conn` keeps statements prepared (`conn.prepared`, LRU).
+  Compiling costs SQLite about as much as running a small statement.
+  Only statements that read or modify data or control a transaction are
+  kept (`cacheable`): some PRAGMAs take effect when compiled, not when run.
+  The driver panics when a connection is used after `Close`; `conn.closed`
+  guards against that.
+- `store.Rows` passes `driver.RowsColumnScanner` (Go 1.27) through
+  `cluster.ColumnScanner` to the root driver's `scanRows`, so a column of
+  a local read goes from SQLite straight into the destination given to
+  `Scan`. Rows that arrive from another node are buffered and use the
+  plain `rows` type. `TestDirectScanMatchesBuffered` keeps the two paths
+  producing identical values.
 - The read pool keeps one idle connection per CPU. With `database/sql`'s
   default of two, parallel readers opened and closed SQLite connections
   constantly, which cost several times more than the queries themselves.
+- Raft hands the FSM all entries that were committed together
+  (`FSM.ApplyBatch`), and `Store.ApplyAll` runs consecutive entries of
+  plain INSERT/UPDATE/DELETE/REPLACE statements in one SQLite transaction
+  (`applyGroup`); a transaction per entry costs about three times as
+  much. Which entries share a transaction depends on timing and differs
+  between nodes, so the outcome of an entry must never depend on it.
+  `applyGroup` gives up, and the entries are applied one by one, when a
+  statement ended the whole transaction (`ON CONFLICT ROLLBACK`,
+  `RAISE(ROLLBACK)`) or COMMIT failed, and it is not used at all while the
+  schema mentions a deferred foreign key (`writer.groupSafe`), which is
+  checked at COMMIT and could be satisfied by a later entry. Anything
+  that is not plain DML is applied alone and makes the store look at the
+  schema again. `TestApplyAllMatchesApply` (random batches, random
+  grouping) and `TestNodesStayIdenticalUnderConflicts` guard this; both
+  were checked to fail when one of the rules is removed. Any new way for
+  a statement to depend on its transaction must be added to all three
+  places.
+- SQLite's `last_insert_rowid()` and `changes()` belong to the connection,
+  not to the data: they differ between nodes after a restart, and a
+  given-up group runs earlier entries twice. Inside one entry they are
+  reliable. `LastInsertId` and `RowsAffected` of a statement that did not
+  insert or modify rows are whatever the connection last saw.
 - `leaderTx` begins with `leaderReadCheck` (a barrier once per term plus
   `VerifyLeader`) instead of a barrier per transaction.
 - Benchmarks live in `bench_test.go`. Disk benchmarks must not use
