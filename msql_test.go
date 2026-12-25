@@ -1,18 +1,22 @@
 package msql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/tpyle/msql/discovery"
+	"github.com/tpyle/msql/internal/command"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -788,5 +792,118 @@ func BenchmarkTxCommit(b *testing.B) {
 		if err := tx.Commit(); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// TestDirectScanMatchesBuffered reads the same rows in the two ways a
+// result set reaches the program: directly from the local database, with
+// columns stored straight into the destinations, and buffered from the
+// leader. Both must produce the same Go values for every destination type.
+func TestDirectScanMatchesBuffered(t *testing.T) {
+	nodes := openCluster(t, 2)
+	f := follower(t, nodes)
+	db := f.DB()
+	mustExec(t, db, "CREATE TABLE v(id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, b BLOB, flag BOOLEAN, at DATETIME, n TEXT)")
+	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	mustExec(t, db, "INSERT INTO v VALUES(1, ?, ?, ?, ?, ?, ?, NULL)", 42, 2.5, "text", []byte{0, 1, 2}, true, at)
+	mustExec(t, db, "INSERT INTO v VALUES(2, ?, ?, ?, ?, ?, ?, NULL)", -7, 0.0, "", []byte{}, false, at.Add(time.Hour))
+
+	type row struct {
+		ID   int
+		I    int64
+		I32  int32
+		R    float64
+		S    string
+		B    []byte
+		Flag bool
+		At   time.Time
+		N    sql.NullString
+		Any  any
+		Str  string // an integer column read as a string
+	}
+	read := func(ctx context.Context) []row {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, "SELECT id, i, i, r, s, b, flag, at, n, s, i FROM v ORDER BY id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		types, err := rows.ColumnTypes()
+		if err != nil || types[0].DatabaseTypeName() != "INTEGER" || types[7].DatabaseTypeName() != "DATETIME" {
+			t.Fatalf("column types: %v", err)
+		}
+		var out []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.ID, &r.I, &r.I32, &r.R, &r.S, &r.B, &r.Flag, &r.At, &r.N, &r.Any, &r.Str); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	direct := read(testCtx(t))
+	buffered := read(linear(t))
+	if len(direct) != 2 || !reflect.DeepEqual(direct, buffered) {
+		t.Fatalf("direct and buffered reads differ:\n direct   %+v\n buffered %+v", direct, buffered)
+	}
+	first := direct[0]
+	if first.I != 42 || first.I32 != 42 || first.R != 2.5 || first.S != "text" || !bytes.Equal(first.B, []byte{0, 1, 2}) ||
+		!first.Flag || !first.At.Equal(at) || first.N.Valid || first.Any != "text" || first.Str != "42" {
+		t.Fatalf("unexpected values: %+v", first)
+	}
+	// A destination the value does not fit is an error in both modes.
+	for _, ctx := range []context.Context{testCtx(t), linear(t)} {
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT s FROM v WHERE id = 1").Scan(&n); err == nil {
+			t.Fatal("scanning text into an int must fail")
+		}
+	}
+}
+
+// fakeRows is a result set without direct column scanning.
+type fakeRows struct{ left int }
+
+func (f *fakeRows) Columns() []string   { return []string{"a"} }
+func (f *fakeRows) DeclTypes() []string { return []string{""} }
+func (f *fakeRows) Close() error        { return nil }
+func (f *fakeRows) Next(dest []any) error {
+	if f.left == 0 {
+		return io.EOF
+	}
+	f.left--
+	dest[0] = int64(f.left)
+	return nil
+}
+
+func TestRowsTypeSelection(t *testing.T) {
+	if _, ok := newRows(&fakeRows{left: 1}).(driver.RowsColumnScanner); ok {
+		t.Fatal("a result set without column scanning must not claim it")
+	}
+	n := openCluster(t, 1)[0]
+	mustExec(t, n.DB(), "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	mustExec(t, n.DB(), "INSERT INTO t VALUES(5), (6)")
+	local, err := n.c.Query(testCtx(t), command.Statement{SQL: "SELECT id FROM t ORDER BY id"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRows(local)
+	defer func() { _ = r.Close() }()
+	if _, ok := r.(driver.RowsColumnScanner); !ok {
+		t.Fatal("a local read should scan columns directly")
+	}
+	// Next still works for callers that use the driver interface directly.
+	dest := make([]driver.Value, 1)
+	if err := r.Next(dest); err != nil || dest[0].(int64) != 5 {
+		t.Fatalf("got %v, %v", dest, err)
+	}
+	if err := r.Next(dest); err != nil || dest[0].(int64) != 6 {
+		t.Fatalf("got %v, %v", dest, err)
+	}
+	if err := r.Next(dest); err != io.EOF {
+		t.Fatalf("got %v", err)
 	}
 }

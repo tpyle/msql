@@ -16,7 +16,7 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `migrations.go` | `Migration`, `WithMigrations` logic, `MigrationsTable`. |
 | `discovery/` | `Discoverer` interface, `Static`, `DNS`, `Func`. No dependency on the rest. |
 | `internal/command/` | Types that cross the Raft log and the wire: `Statement`, `Batch`, `Response`, `Rows`, `Value`, structured `Error` with `ErrKind`. Gob encoded, batch format has a version byte. |
-| `internal/store/` | SQLite wrapper (`modernc.org/sqlite`): `Apply` (atomic batch), `Query` (read-only conn), `Session` (interactive write tx), `ReadSession`, `Snapshot`/`Restore`. `check.go` is the lexical determinism / unsupported-statement check. |
+| `internal/store/` | SQLite wrapper (`modernc.org/sqlite`): `Apply` (atomic batch), `Query` (read-only conn), `Session` (interactive write tx), `ReadSession`, `Snapshot`/`Restore`. `pool.go` is the direct read connection pool and streaming `Rows`. `check.go` is the lexical determinism / unsupported-statement check. |
 | `internal/fsm/` | `raft.FSM` over a `Store` interface; tracks the applied index (`WaitApplied`); snapshot stream = 12 byte header + SQLite file. |
 | `internal/transport/` | One TCP listener per node; handshake (mutual HMAC over a shared secret, optional TLS) selects a Raft stream or an RPC stream. Provides the `raft.StreamLayer`. |
 | `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove). |
@@ -78,6 +78,17 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 - The database is opened with SQLite's `unix-excl` VFS on unix: the node is
   the only process using the file, and this removes the locking system
   calls from every transaction.
+- Reads do not go through an inner `database/sql`. `store/pool.go` holds
+  raw SQLite driver connections (`connPool`) and `store.Rows` passes
+  `driver.RowsColumnScanner` (Go 1.27) through `cluster.ColumnScanner` to
+  the root driver's `scanRows`, so a column goes from SQLite straight into
+  the destination given to `Scan`. Rows that arrive from another node are
+  buffered and use the plain `rows` type. `TestDirectScanMatchesBuffered`
+  keeps the two paths producing identical values. The write connection
+  (`Apply`, `Session`) and snapshots still use `database/sql`.
+- The read pool keeps one idle connection per CPU. With `database/sql`'s
+  default of two, parallel readers opened and closed SQLite connections
+  constantly, which cost several times more than the queries themselves.
 - `leaderTx` begins with `leaderReadCheck` (a barrier once per term plus
   `VerifyLeader`) instead of a barrier per transaction.
 - Benchmarks live in `bench_test.go`. Disk benchmarks must not use
