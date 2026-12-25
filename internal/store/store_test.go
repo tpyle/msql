@@ -415,7 +415,7 @@ func TestOpenDiscardsOldData(t *testing.T) {
 	mustApply(t, s, stmt("CREATE TABLE t(id)"))
 	// Simulate a crash: leave the files behind.
 	s.mu.Lock()
-	_ = s.h.write.Close()
+	s.h.write.close()
 	s.h.read.close()
 	_ = s.h.aux.Close()
 	s.closed = true

@@ -32,6 +32,14 @@ func (s *fakeStore) Apply(b *command.Batch) *command.Response {
 	return &command.Response{Results: make([]command.StatementResult, len(b.Statements))}
 }
 
+func (s *fakeStore) ApplyAll(batches []*command.Batch) []*command.Response {
+	out := make([]*command.Response, len(batches))
+	for i, b := range batches {
+		out[i] = s.Apply(b)
+	}
+	return out
+}
+
 func (s *fakeStore) Snapshot(path string) error {
 	if s.snapshotErr != nil {
 		return s.snapshotErr
@@ -229,5 +237,71 @@ func TestWithRealStore(t *testing.T) {
 	row := make([]any, 1)
 	if err := rows.Next(row); err != nil || row[0] != "a" {
 		t.Fatalf("row: %v %v", row, err)
+	}
+}
+
+func TestApplyBatch(t *testing.T) {
+	fs := &fakeStore{}
+	f := New(fs, t.TempDir())
+	if got := f.ApplyBatch(nil); len(got) != 0 {
+		t.Fatalf("empty batch: %v", got)
+	}
+	logs := []*raft.Log{
+		logEntry(t, 5, "A"),
+		{Index: 6, Type: raft.LogConfiguration, Data: []byte("membership")},
+		{Index: 7, Type: raft.LogCommand, Data: []byte{0xff, 1, 2}},
+		logEntry(t, 8, "B"),
+		{Index: 9, Type: raft.LogConfiguration},
+	}
+	out := f.ApplyBatch(logs)
+	if len(out) != len(logs) {
+		t.Fatalf("got %d responses", len(out))
+	}
+	for _, i := range []int{0, 3} {
+		resp := out[i].(*command.Response)
+		if resp.Err != nil || resp.Index != logs[i].Index || len(resp.Results) != 1 {
+			t.Fatalf("response %d: %+v", i, resp)
+		}
+	}
+	if out[1] != nil || out[4] != nil {
+		t.Fatalf("membership changes have no response: %v %v", out[1], out[4])
+	}
+	if resp := out[2].(*command.Response); resp.Err == nil || resp.Index != 7 {
+		t.Fatalf("undecodable entry: %+v", resp)
+	}
+	if len(fs.applied) != 2 || fs.applied[0].Statements[0].SQL != "A" || fs.applied[1].Statements[0].SQL != "B" {
+		t.Fatalf("applied: %+v", fs.applied)
+	}
+	// The index covers the whole batch, including its last entry.
+	if f.AppliedIndex() != 9 {
+		t.Fatalf("applied index %d", f.AppliedIndex())
+	}
+	if err := f.WaitApplied(context.Background(), 9); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyBatchWithRealStore(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	f := New(s, t.TempDir())
+	var _ raft.BatchingFSM = f
+	out := f.ApplyBatch([]*raft.Log{
+		logEntry(t, 1, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)"),
+		logEntry(t, 2, "INSERT INTO t(v) VALUES('a')"),
+		logEntry(t, 3, "INSERT INTO t(v) VALUES('a')"),
+		logEntry(t, 4, "INSERT INTO t(v) VALUES('b')"),
+	})
+	for i, wantErr := range []bool{false, false, true, false} {
+		resp := out[i].(*command.Response)
+		if (resp.Err != nil) != wantErr || resp.Index != uint64(i+1) {
+			t.Fatalf("response %d: %+v (%v)", i, resp, resp.Err)
+		}
+	}
+	if id := out[3].(*command.Response).Results[0].Result.LastInsertID; id != 2 {
+		t.Fatalf("last insert id %d", id)
 	}
 }

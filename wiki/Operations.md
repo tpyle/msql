@@ -89,6 +89,14 @@ hardware. What to expect:
   that on three. Concurrent writes share a sync: throughput grows almost
   linearly with the number of concurrent clients until the CPU is the
   limit, which is at tens of thousands of writes per second.
+- **Without a disk in the way** (`WithInMemory`, or a disk with a fast
+  sync) a node applies concurrent writes in under a microsecond each,
+  because writes that were committed together share one database
+  transaction.
+- **Deferred foreign keys make concurrent writes slower to apply.** A
+  constraint declared `DEFERRABLE INITIALLY DEFERRED` is checked when a
+  transaction ends, so while the schema contains one every write gets a
+  transaction of its own, which costs about three times as much.
 - **Group statements.** Several statements in one `Exec` or one transaction
   are one log entry and one sync.
 - **A linearizable read** costs a round trip from the leader to a majority,
