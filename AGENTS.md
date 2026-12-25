@@ -22,7 +22,7 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove). |
 | `examples/` | `single`, `cluster` (3 nodes in one process), `migrations`, `kvserver` (multi-process HTTP service), `crud` (REST service with `Dockerfile` and `docker-compose.yml`; build context is the repository root, see `.dockerignore`). |
 | `wiki/` | User documentation. Keep in sync with behaviour changes. Published to the GitHub wiki by `.github/workflows/wiki.yaml`, so link between pages as `Page.md` and to anything outside `wiki/` with a full URL. |
-| `.github/` | `workflows/auto.yaml` (tidy, gofmt, vet, CGO-free build, race tests, golangci-lint; job name `Test and Lint`), `workflows/wiki.yaml`, `dependabot.yml`, `CODEOWNERS`. |
+| `.github/` | `workflows/auto.yaml` (tidy, gofmt, vet, CGO-free build, race tests, one iteration of every benchmark, golangci-lint; job name `Test and Lint`), `workflows/wiki.yaml`, `dependabot.yml`, `CODEOWNERS`. |
 
 ## Design facts worth knowing
 

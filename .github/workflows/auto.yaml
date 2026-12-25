@@ -41,6 +41,11 @@ jobs:
       - name: Test
         run: go test -race -coverprofile=coverage.out ./...
 
+      # Runs every benchmark once so that a broken one is noticed. Timings
+      # from a shared runner mean nothing and are not checked.
+      - name: Benchmark smoke run
+        run: go test -run xxx -bench . -benchtime 1x ./...
+
       # The golangci-lint release must be built with a Go version at least
       # as new as the one in go.mod.
       - name: Lint
