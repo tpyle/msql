@@ -55,8 +55,33 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 - Query classification: there is no parser. A query runs on a
   `query_only` connection first; a read-only error (SQLite code 8) means it
   is a write and it is re-routed through Raft.
-- Read-your-writes: replies carry the Raft index and the calling node waits
-  for its own FSM to reach it (`waitLocal`).
+- Read-your-writes: replies carry the Raft index and the calling node
+  records it (`noteWrite`). Writes do not wait for the local FSM, because a
+  follower only learns of a commit from the leader's next message, up to
+  ~100ms later when no other write follows. Instead, while the node is
+  behind its own write, queries are served by the leader (`freshRead`) and
+  local read-only transactions wait (`awaitWrites`). Anything that reads
+  the local database on behalf of a caller must go through one of the two.
+- Log entries use a hand written binary encoding (`command.EncodeBatch`,
+  version byte 2); the gob format of v0.1.0 (version byte 1) is still
+  decoded. Result sets implement `encoding.BinaryMarshaler`, which gob
+  picks up inside RPC messages. Both decoders are fuzzed; gob for log
+  entries cost about 20us per entry because every new decoder recompiles
+  its type information.
+- Changing anything nodes exchange requires bumping
+  `transport.protocolVersion`, so mixed versions refuse to connect instead
+  of diverging.
+- `store.Apply` runs a batch of one plain INSERT/UPDATE/DELETE/REPLACE
+  without BEGIN/COMMIT (`standalone`). The test is deliberately narrow:
+  SAVEPOINT or a multi-statement string outside a transaction would leave
+  the write connection in a transaction or lose atomicity.
+- The database is opened with SQLite's `unix-excl` VFS on unix: the node is
+  the only process using the file, and this removes the locking system
+  calls from every transaction.
+- `leaderTx` begins with `leaderReadCheck` (a barrier once per term plus
+  `VerifyLeader`) instead of a barrier per transaction.
+- Benchmarks live in `bench_test.go`. Disk benchmarks must not use
+  `testOpts`, which sets `WithInMemory`.
 - `ErrResultUnknown` is returned only when a write may have reached the
   leader. Idle pooled connections are watched (`peerConn.watchIdle`) so a
   connection closed by a dead leader is not reused for a write.

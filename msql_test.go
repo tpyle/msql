@@ -628,6 +628,10 @@ func TestNoQuorum(t *testing.T) {
 	nodes := openCluster(t, 2, WithApplyTimeout(500*time.Millisecond))
 	mustExec(t, nodes[0].DB(), "CREATE TABLE t(id INTEGER PRIMARY KEY)")
 	mustExec(t, nodes[1].DB(), "INSERT INTO t VALUES(1)")
+	// A local read waits until the follower has applied its own write.
+	if got := scanInt(t, testCtx(t), nodes[1].DB(), "SELECT count(*) FROM t"); got != 1 {
+		t.Fatalf("got %d", got)
+	}
 	if err := nodes[0].Close(); err != nil {
 		t.Fatal(err)
 	}

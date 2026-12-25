@@ -1126,3 +1126,85 @@ func BenchmarkExecuteThreeNodesViaFollower(b *testing.B) {
 		}
 	})
 }
+
+// TestLocalReadAfterLeaderLoss covers the one case in which a local read
+// cannot observe a write acknowledged on its node: the leader acknowledged
+// the write and failed before telling the follower that it was committed,
+// and there is no majority to elect a new leader. The first read waits,
+// bounded by the apply timeout; later reads are served without waiting.
+func TestLocalReadAfterLeaderLoss(t *testing.T) {
+	nodes := startCluster(t, 2, func(c *Config) { c.ApplyTimeout = 300 * time.Millisecond })
+	f := followerOf(t, nodes)
+	exec(t, f, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	if got := count(t, f, "t"); got != 0 {
+		t.Fatalf("got %d", got)
+	}
+	if err := leaderOf(t, nodes).Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Pretend a write was acknowledged at an index the follower never
+	// learns to be committed.
+	pending := f.fsm.AppliedIndex() + 1000
+	f.noteWrite(pending)
+	read := func(ctx context.Context) (time.Duration, error) {
+		start := time.Now()
+		rows, err := f.Query(ctx, stmt("SELECT count(*) FROM t"), false)
+		if err == nil {
+			_ = rows.Close()
+		}
+		return time.Since(start), err
+	}
+	// A cancelled caller does not make the node give up on the write.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, _ = read(ctx)
+	cancel()
+	if f.writeIndex.Load() != pending {
+		t.Fatal("a cancelled read must not clear the pending write")
+	}
+	if d, err := read(context.Background()); err != nil || d < 250*time.Millisecond {
+		t.Fatalf("the first read should wait for the apply timeout, took %s (%v)", d, err)
+	}
+	if d, err := read(context.Background()); err != nil || d > 200*time.Millisecond {
+		t.Fatalf("later reads must not wait again, took %s (%v)", d, err)
+	}
+}
+
+// TestFreshReadErrors checks that a query served by the leader on behalf
+// of a lagging follower reports SQL errors and handles writing queries the
+// same way a local read does.
+func TestFreshReadErrors(t *testing.T) {
+	nodes := startCluster(t, 3)
+	f := followerOf(t, nodes)
+	exec(t, f, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	behind := func() { f.noteWrite(f.fsm.AppliedIndex() + 1000) }
+	behind()
+	if _, err := f.Query(context.Background(), stmt("SELECT * FROM missing"), false); !command.IsKind(err, command.ErrSQL) {
+		t.Fatalf("got %v", err)
+	}
+	behind()
+	rows, err := f.Query(context.Background(), stmt("INSERT INTO t VALUES(7) RETURNING id"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(t, rows); len(got) != 1 || got[0][0].(int64) != 7 {
+		t.Fatalf("got %v", got)
+	}
+	behind()
+	if got := query(t, f, false, "SELECT count(*) FROM t")[0][0].(int64); got != 1 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+// TestReadYourWritesOnFollower checks that a local read on a follower
+// always observes the writes made through that follower.
+func TestReadYourWritesOnFollower(t *testing.T) {
+	nodes := startCluster(t, 3)
+	f := followerOf(t, nodes)
+	exec(t, f, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	for i := 1; i <= 200; i++ {
+		exec(t, f, "INSERT INTO t VALUES(?)", int64(i))
+		if got := query(t, f, false, "SELECT count(*) FROM t")[0][0].(int64); got != int64(i) {
+			t.Fatalf("after %d inserts the follower sees %d rows", i, got)
+		}
+	}
+}

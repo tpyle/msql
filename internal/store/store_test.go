@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -520,5 +521,108 @@ func BenchmarkQuery(b *testing.B) {
 		}
 		_ = rows.Next(row)
 		_ = rows.Close()
+	}
+}
+
+func TestStandalone(t *testing.T) {
+	yes := []string{
+		"INSERT INTO t VALUES(1)",
+		"  \n\tinsert into t values(1);  \n",
+		"UPDATE t SET a = 1",
+		"delete from t",
+		"REPLACE INTO t VALUES(1)",
+		"INSERT OR ROLLBACK INTO t VALUES(1)",
+	}
+	no := []string{
+		"",
+		"SAVEPOINT s",
+		"RELEASE s",
+		"CREATE TABLE t(a)",
+		"INSERT INTO t VALUES(1); INSERT INTO t VALUES(2)",
+		"INSERT INTO t VALUES(';')", // a semicolon anywhere is treated with suspicion
+		"/* c */ INSERT INTO t VALUES(1)",
+		"INSERTED",
+		"WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+		"SELECT 1",
+	}
+	for _, sql := range yes {
+		if !standalone(sql) {
+			t.Errorf("%q should be standalone", sql)
+		}
+	}
+	for _, sql := range no {
+		if standalone(sql) {
+			t.Errorf("%q should not be standalone", sql)
+		}
+	}
+}
+
+// TestApplyStandaloneMatchesTransaction checks that a single statement
+// behaves the same with and without an enclosing transaction: results,
+// errors, atomicity, and the state the write connection is left in.
+func TestApplyStandaloneMatchesTransaction(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	one := func(sql string, query bool, args ...any) *command.Response {
+		st := command.Statement{SQL: sql, Query: query}
+		for _, a := range args {
+			v, err := command.ToValue(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Args = append(st.Args, command.Arg{Value: v})
+		}
+		return s.Apply(&command.Batch{Statements: []command.Statement{st}})
+	}
+	if r := one("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)", false); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	r := one("INSERT INTO t(v) VALUES(?)", false, "a")
+	if r.Err != nil || r.Results[0].Result.LastInsertID != 1 || r.Results[0].Result.RowsAffected != 1 {
+		t.Fatalf("insert: %+v", r)
+	}
+	r = one("INSERT INTO t(v) VALUES(?) RETURNING id, v", true, "b")
+	if r.Err != nil || len(r.Results[0].Rows.Data) != 1 || r.Results[0].Rows.Data[0][0].I != 2 {
+		t.Fatalf("returning: %+v", r)
+	}
+	// A failing multi-row statement changes nothing, including with the
+	// conflict clause that rolls back the enclosing transaction.
+	for _, sql := range []string{
+		"INSERT INTO t(v) VALUES('c'), ('a')",
+		"INSERT OR ROLLBACK INTO t(v) VALUES('c'), ('a')",
+		"INSERT OR ROLLBACK INTO t(v) VALUES('c'), ('a') RETURNING id",
+	} {
+		r = one(sql, strings.Contains(sql, "RETURNING"))
+		if r.Err == nil || r.Err.Kind != command.ErrSQL || r.Err.Code&0xff != 19 {
+			t.Fatalf("%s: %+v", sql, r.Err)
+		}
+	}
+	r = one("UPDATE t SET v = v || '!' WHERE id > ?", false, int64(0))
+	if r.Err != nil || r.Results[0].Result.RowsAffected != 2 {
+		t.Fatalf("update: %+v", r)
+	}
+	// The connection is still in autocommit mode: a multi-statement batch
+	// can open its transaction, and a session too.
+	r = s.Apply(&command.Batch{Statements: []command.Statement{{SQL: "INSERT INTO t(v) VALUES('x')"}, {SQL: "DELETE FROM t WHERE v = 'x'"}}})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	sess, err := s.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Query(context.Background(), command.Statement{SQL: "SELECT group_concat(v, ',') FROM (SELECT v FROM t ORDER BY id)"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err := rows.Buffer()
+	if err != nil || buf.Data[0][0].S != "a!,b!" {
+		t.Fatalf("final state: %+v, %v", buf, err)
 	}
 }
