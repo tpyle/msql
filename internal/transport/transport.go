@@ -11,12 +11,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -31,16 +33,84 @@ const (
 )
 
 const (
-	protocolVersion byte = 3
+	protocolVersion byte = 4
 	nonceSize            = 32
 	macSize              = sha256.Size
 	statusOK        byte = 0
+	// statusWrongCluster tells the dialing side that it authenticated but
+	// belongs to a different cluster.
+	statusWrongCluster byte = 2
+	// helloSize is the length of the first message of the handshake.
+	helloSize = 6 + len(ClusterID{}) + nonceSize
 )
 
 var magic = [4]byte{'M', 'S', 'Q', 'L'}
 
 // ErrAuth is returned when the peer does not hold the same shared secret.
 var ErrAuth = errors.New("transport: peer authentication failed")
+
+// ErrWrongCluster is returned when the peer belongs to a different cluster,
+// or when only one of the two ends knows which cluster it belongs to and
+// the connection is for replication.
+var ErrWrongCluster = errors.New("transport: peer belongs to a different cluster")
+
+// ClusterID identifies a cluster. The zero value means that the node does
+// not know of an identity: it has not joined a cluster yet, or its cluster
+// was created before clusters had one.
+type ClusterID [16]byte
+
+// IsZero reports whether the ID is unset.
+func (id ClusterID) IsZero() bool { return id == ClusterID{} }
+
+// String returns the ID in hexadecimal, or an empty string when unset.
+func (id ClusterID) String() string {
+	if id.IsZero() {
+		return ""
+	}
+	return hex.EncodeToString(id[:])
+}
+
+// ParseClusterID is the inverse of ClusterID.String.
+func ParseClusterID(s string) (ClusterID, error) {
+	var id ClusterID
+	if s == "" {
+		return id, nil
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != len(id) {
+		return id, fmt.Errorf("transport: %q is not a cluster ID", s)
+	}
+	copy(id[:], b)
+	return id, nil
+}
+
+// NewClusterID returns a random cluster ID.
+func NewClusterID() (ClusterID, error) {
+	var id ClusterID
+	for id.IsZero() {
+		if _, err := rand.Read(id[:]); err != nil {
+			return id, err
+		}
+	}
+	return id, nil
+}
+
+// compatible reports whether two nodes with the given cluster IDs may
+// talk over a stream of the given type. Nodes of different clusters never
+// may. When only one of them has an ID, replication is refused, because
+// that would let a node with state of its own be drawn into a cluster it
+// does not belong to; requests are allowed, because a new node has to ask
+// a cluster for its ID before it can join.
+func compatible(stream byte, a, b ClusterID) bool {
+	switch {
+	case a == b:
+		return true
+	case a.IsZero() || b.IsZero():
+		return stream == StreamRPC
+	default:
+		return false
+	}
+}
 
 // ErrClosed is returned once the transport is closed.
 var ErrClosed = errors.New("transport: closed")
@@ -57,6 +127,9 @@ type Config struct {
 	TLS *tls.Config
 	// Secret is the shared secret both ends of a connection must hold.
 	Secret []byte
+	// ClusterID is the identity of the node's cluster when it starts. It
+	// can be set later with SetClusterID.
+	ClusterID ClusterID
 	// HandshakeTimeout bounds the handshake. Zero means 10 seconds.
 	HandshakeTimeout time.Duration
 	// InterfaceAddrs lists the local interface addresses and is used to
@@ -77,7 +150,16 @@ type Transport struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+
+	cluster atomic.Pointer[ClusterID]
 }
+
+// ClusterID returns the cluster identity presented to peers.
+func (t *Transport) ClusterID() ClusterID { return *t.cluster.Load() }
+
+// SetClusterID changes the cluster identity presented to peers. It applies
+// to connections made from then on.
+func (t *Transport) SetClusterID(id ClusterID) { t.cluster.Store(&id) }
 
 // Listen binds the listener. Connections are not accepted until Serve is
 // called.
@@ -97,14 +179,16 @@ func Listen(cfg Config) (*Transport, error) {
 		_ = ln.Close()
 		return nil, err
 	}
-	return &Transport{
+	t := &Transport{
 		cfg:       cfg,
 		ln:        ln,
 		advertise: advertise,
 		raftCh:    make(chan net.Conn),
 		closeCh:   make(chan struct{}),
 		conns:     make(map[net.Conn]struct{}),
-	}, nil
+	}
+	t.SetClusterID(cfg.ClusterID)
+	return t, nil
 }
 
 // resolveAdvertise picks the address peers should dial. An explicit
@@ -204,7 +288,7 @@ func (t *Transport) accept(conn net.Conn, rpc func(net.Conn)) {
 		conn = tls.Server(conn, t.cfg.TLS)
 	}
 	_ = conn.SetDeadline(time.Now().Add(t.cfg.HandshakeTimeout))
-	stream, err := serverHandshake(conn, t.cfg.Secret)
+	stream, err := serverHandshake(conn, t.cfg.Secret, t.ClusterID())
 	if err != nil {
 		_ = conn.Close()
 		return
@@ -277,7 +361,7 @@ func (t *Transport) Dial(ctx context.Context, addr string, stream byte) (net.Con
 	// A caller that gives up must not wait for a peer that accepted the
 	// connection and then stays silent.
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
-	err = clientHandshake(conn, t.cfg.Secret, stream)
+	err = clientHandshake(conn, t.cfg.Secret, stream, t.ClusterID())
 	if !stop() || err != nil {
 		_ = conn.Close()
 		if err == nil {
@@ -316,16 +400,19 @@ func mac(secret []byte, label byte, parts ...[]byte) []byte {
 
 // clientHandshake runs the dialing side of the handshake:
 //
-//	client -> server: magic, version, stream type, client nonce
-//	server -> client: server nonce, HMAC(secret, 's', client nonce)
-//	client -> server: HMAC(secret, 'c', server nonce, stream type)
+//	client -> server: magic, version, stream type, client cluster ID, client nonce
+//	server -> client: server nonce, server cluster ID, HMAC(secret, 's', client nonce, server cluster ID)
+//	client -> server: HMAC(secret, 'c', server nonce, stream type, client cluster ID)
 //	server -> client: status byte
 //
-// Each side proves knowledge of the secret over a nonce chosen by the other.
-func clientHandshake(conn io.ReadWriter, secret []byte, stream byte) error {
-	hello := make([]byte, 0, 6+nonceSize)
+// Each side proves knowledge of the secret over a nonce chosen by the
+// other, and the proof covers the cluster ID it claims. Either side ends
+// the handshake with ErrWrongCluster when the IDs do not go together.
+func clientHandshake(conn io.ReadWriter, secret []byte, stream byte, id ClusterID) error {
+	hello := make([]byte, 0, helloSize)
 	hello = append(hello, magic[:]...)
 	hello = append(hello, protocolVersion, stream)
+	hello = append(hello, id[:]...)
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
@@ -334,30 +421,38 @@ func clientHandshake(conn io.ReadWriter, secret []byte, stream byte) error {
 	if _, err := conn.Write(hello); err != nil {
 		return err
 	}
-	reply := make([]byte, nonceSize+macSize)
+	reply := make([]byte, nonceSize+len(id)+macSize)
 	if _, err := io.ReadFull(conn, reply); err != nil {
 		return err
 	}
-	if !hmac.Equal(reply[nonceSize:], mac(secret, 's', nonce)) {
+	serverNonce, serverID, proof := reply[:nonceSize], ClusterID(reply[nonceSize:nonceSize+len(id)]), reply[nonceSize+len(id):]
+	if !hmac.Equal(proof, mac(secret, 's', nonce, serverID[:])) {
 		return ErrAuth
 	}
-	if _, err := conn.Write(mac(secret, 'c', reply[:nonceSize], []byte{stream})); err != nil {
+	if !compatible(stream, id, serverID) {
+		return ErrWrongCluster
+	}
+	if _, err := conn.Write(mac(secret, 'c', serverNonce, []byte{stream}, id[:])); err != nil {
 		return err
 	}
 	var status [1]byte
 	if _, err := io.ReadFull(conn, status[:]); err != nil {
 		return err
 	}
-	if status[0] != statusOK {
+	switch status[0] {
+	case statusOK:
+		return nil
+	case statusWrongCluster:
+		return ErrWrongCluster
+	default:
 		return ErrAuth
 	}
-	return nil
 }
 
 // serverHandshake runs the accepting side of the handshake and returns the
 // requested stream type.
-func serverHandshake(conn io.ReadWriter, secret []byte) (byte, error) {
-	hello := make([]byte, 6+nonceSize)
+func serverHandshake(conn io.ReadWriter, secret []byte, id ClusterID) (byte, error) {
+	hello := make([]byte, helloSize)
 	if _, err := io.ReadFull(conn, hello); err != nil {
 		return 0, err
 	}
@@ -365,11 +460,13 @@ func serverHandshake(conn io.ReadWriter, secret []byte) (byte, error) {
 		return 0, errors.New("transport: unknown protocol")
 	}
 	stream := hello[5]
+	clientID := ClusterID(hello[6 : 6+len(id)])
+	clientNonce := hello[6+len(id):]
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return 0, err
 	}
-	reply := append(append([]byte{}, nonce...), mac(secret, 's', hello[6:])...)
+	reply := append(append(append([]byte{}, nonce...), id[:]...), mac(secret, 's', clientNonce, id[:])...)
 	if _, err := conn.Write(reply); err != nil {
 		return 0, err
 	}
@@ -377,8 +474,12 @@ func serverHandshake(conn io.ReadWriter, secret []byte) (byte, error) {
 	if _, err := io.ReadFull(conn, proof); err != nil {
 		return 0, err
 	}
-	if !hmac.Equal(proof, mac(secret, 'c', nonce, []byte{stream})) {
+	if !hmac.Equal(proof, mac(secret, 'c', nonce, []byte{stream}, clientID[:])) {
 		return 0, ErrAuth
+	}
+	if !compatible(stream, id, clientID) {
+		_, _ = conn.Write([]byte{statusWrongCluster})
+		return 0, ErrWrongCluster
 	}
 	if _, err := conn.Write([]byte{statusOK}); err != nil {
 		return 0, err

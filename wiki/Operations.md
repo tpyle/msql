@@ -31,6 +31,7 @@ The data directory contains:
 
 | Path | Content |
 |---|---|
+| `cluster-id` | Identity of the cluster the node belongs to |
 | `raft/raft.db` | Raft log and metadata (BoltDB) |
 | `raft/snapshots/` | The two most recent snapshots |
 | `db/` | Local SQLite database, rebuilt on every start |
@@ -79,7 +80,7 @@ different protocol versions refuse each other's connections rather than
 risk applying writes differently, so such an upgrade cannot be done one
 node at a time: stop all nodes, then start them with the new version. Data
 directories written by older versions remain readable. The protocol changed
-after v0.1.0 and again after v0.2.1.
+after v0.1.0, after v0.2.1 and after v0.3.0.
 
 ## Moving the leader
 
@@ -88,6 +89,23 @@ to the most current one when the ID is empty. Use it before taking the
 leader down for maintenance, or to keep the leader near the writers.
 Writes pause for a moment and open read-write transactions fail with
 `msql.ErrLeadershipLost`.
+
+## Cluster identity
+
+Every cluster has a random identity, created when it is bootstrapped and
+reported by `node.ClusterID()`. A node learns it when it joins and keeps
+it in its data directory. Nodes with different identities refuse each
+other's connections, so two clusters cannot be mixed up by a wrong
+address, a copied data directory or a shared secret.
+
+A node that holds data of one cluster and is pointed at another with
+`WithJoin` or discovery is refused. It starts as a member of the cluster
+its data belongs to and logs an error saying so. If it is meant to join
+the other cluster, erase its data directory first.
+
+A cluster created with v0.3.0 or earlier has no identity and behaves as
+before; `ClusterID` returns an empty string. It gets one when a node is
+recovered with `msql.Recover`.
 
 ## Losing the majority
 

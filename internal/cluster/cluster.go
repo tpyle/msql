@@ -137,6 +137,9 @@ type Cluster struct {
 	// writeLock serializes interactive transactions against all other
 	// writes proposed by this node while it is leader.
 	writeLock *semaphore.Weighted
+	// hasState reports whether the node found Raft state on disk when it
+	// started, which makes it a member of a cluster already.
+	hasState bool
 	// replayTarget is the log index of the newest write found on disk at
 	// startup.
 	replayTarget uint64
@@ -267,6 +270,10 @@ func (c *Cluster) start() (hasState bool, err error) {
 	if hasState, err = raft.HasExistingState(logs, stable, snaps); err != nil {
 		return false, fmt.Errorf("cluster: inspect raft state: %w", err)
 	}
+	c.hasState = hasState
+	if err := c.initClusterID(); err != nil {
+		return false, err
+	}
 	if hasState {
 		c.replayTarget = lastCommandIndex(logs)
 	}
@@ -327,7 +334,11 @@ func (c *Cluster) enterCluster(hasState bool) error {
 				defer c.wg.Done()
 				ctx, cancel := context.WithTimeout(c.ctx, c.cfg.JoinTimeout)
 				defer cancel()
-				if _, err := c.join(ctx); err != nil && c.ctx.Err() == nil {
+				switch _, err := c.join(ctx); {
+				case err == nil || c.ctx.Err() != nil:
+				case command.IsKind(err, command.ErrWrongCluster):
+					c.log.Error("the addresses this node was given belong to a different cluster than its data; it continues as a member of its own", "error", err)
+				default:
 					c.log.Warn("could not re-announce node to the cluster", "error", err)
 				}
 			}()

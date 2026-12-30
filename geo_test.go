@@ -65,6 +65,10 @@ func TestRecoverPromotesReplica(t *testing.T) {
 	if err := replica.DB().QueryRowContext(ctx, "SELECT count(*) FROM t").Scan(&n); err != nil || n != 10 {
 		t.Fatalf("got %d, %v", n, err)
 	}
+	before := replica.ClusterID()
+	if before == "" || before != voter.ClusterID() {
+		t.Fatalf("members disagree on the cluster identity: %q and %q", before, voter.ClusterID())
+	}
 	if err := voter.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +79,7 @@ func TestRecoverPromotesReplica(t *testing.T) {
 	if err := Recover(replicaOpts...); err != nil {
 		t.Fatal(err)
 	}
-	promoted := open(t, disk("replica", replicaDir, replicaAddr, WithSharedSecret("new"))...)
+	promoted := open(t, disk("replica", replicaDir, replicaAddr, WithSharedSecret("old"))...)
 	if err := promoted.WaitForLeader(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +92,9 @@ func TestRecoverPromotesReplica(t *testing.T) {
 	members, err := promoted.Members()
 	if err != nil || len(members) != 1 || !members[0].Voter || !members[0].Leader {
 		t.Fatalf("members: %+v %v", members, err)
+	}
+	if id := promoted.ClusterID(); len(id) != 32 || id == before {
+		t.Fatalf("the recovered node needs a new cluster identity, has %q (was %q)", id, before)
 	}
 }
 

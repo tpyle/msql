@@ -158,6 +158,9 @@ func (c *Cluster) opContext(ctx context.Context) (context.Context, context.Cance
 // serve executes a non-transactional request on this node, which must be
 // the leader. Other nodes answer with an ErrNotLeader reply.
 func (c *Cluster) serve(ctx context.Context, req *request) *reply {
+	if req.Op == opIdentify {
+		return &reply{ClusterID: c.ClusterID()}
+	}
 	if c.raft.State() != raft.Leader {
 		return &reply{Err: c.notLeader()}
 	}
@@ -167,6 +170,11 @@ func (c *Cluster) serve(ctx context.Context, req *request) *reply {
 	case opQuery:
 		return c.leaderQuery(ctx, req.Stmt)
 	case opJoin:
+		if req.ClusterID != c.ClusterID() {
+			// A node that asked for the identity first presents it here.
+			// One that does not has state from somewhere else.
+			return &reply{Err: errWrongCluster}
+		}
 		return c.leaderJoin(req.ID, req.Addr, req.Voter)
 	case opRemove:
 		return c.leaderRemove(req.ID)

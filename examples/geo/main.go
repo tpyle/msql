@@ -141,16 +141,17 @@ func main() {
 	fmt.Printf("an unbounded read still answers: balance %d\n", b)
 
 	// The region is not coming back: continue on the replica. It is
-	// stopped, turned into a cluster of its own, and started as a voter
-	// with a new secret so that nodes of the lost region cannot rejoin by
-	// accident.
+	// stopped, turned into a cluster of its own, and started as a voter.
+	// Recovering gives it a new cluster identity, so nodes of the lost
+	// region that come back with their old data cannot reach it.
+	oldCluster := replica.ClusterID()
 	if err := replica.Close(); err != nil {
 		log.Fatal(err)
 	}
 	if err := msql.Recover(west...); err != nil {
 		log.Fatal(err)
 	}
-	recovered := open(append(west, msql.WithSharedSecret("second-secret"))...)
+	recovered := open(append(west, msql.WithSharedSecret("first-secret"))...)
 	defer func() { _ = recovered.Close() }()
 	if err := recovered.WaitForLeader(ctx); err != nil {
 		log.Fatal(err)
@@ -163,4 +164,5 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Printf("recovered node leads (%t) and accepts writes: balance %d\n", recovered.IsLeader(), b)
+	fmt.Printf("it is a cluster of its own now: new identity %t\n", recovered.ClusterID() != oldCluster)
 }
