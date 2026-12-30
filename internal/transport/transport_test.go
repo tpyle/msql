@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -337,5 +338,36 @@ func selfSigned(t *testing.T) *tls.Config {
 		ClientCAs:    pool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
+	}
+}
+
+func TestAdvertiseFor(t *testing.T) {
+	tests := []struct {
+		bind, advertise, want, wantErr string
+	}{
+		{bind: "127.0.0.1:7000", want: "127.0.0.1:7000"},
+		{bind: "127.0.0.1:7000", advertise: "db.example:9000", want: "db.example:9000"},
+		{bind: ":7000", advertise: "db.example", want: "db.example:7000"},
+		{bind: "0.0.0.0:7000", advertise: "10.1.2.3", want: "10.1.2.3:7000"},
+		{bind: "127.0.0.1:0", wantErr: "fixed port"},
+		{bind: "nonsense", wantErr: "bind address"},
+		{bind: "127.0.0.1:7000", advertise: ":9000", wantErr: "no host"},
+	}
+	for _, tc := range tests {
+		got, err := AdvertiseFor(tc.bind, tc.advertise)
+		switch {
+		case tc.wantErr != "":
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("AdvertiseFor(%q, %q): got %q, %v", tc.bind, tc.advertise, got, err)
+			}
+		case err != nil || got != tc.want:
+			t.Errorf("AdvertiseFor(%q, %q) = %q, %v; want %q", tc.bind, tc.advertise, got, err, tc.want)
+		}
+	}
+	// Without an advertise address a wildcard bind resolves to some
+	// concrete address with the bound port.
+	got, err := AdvertiseFor(":7000", "")
+	if err != nil || !strings.HasSuffix(got, ":7000") || strings.HasPrefix(got, ":") || strings.HasPrefix(got, "0.0.0.0") {
+		t.Errorf("got %q, %v", got, err)
 	}
 }

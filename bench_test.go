@@ -264,3 +264,25 @@ func BenchmarkTx(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkExecBatch measures a two statement atomic batch on one node.
+func BenchmarkExecBatch(b *testing.B) {
+	n := open(b, testOpts("n0", WithBootstrap())...)
+	ctx := testCtx(b)
+	if err := n.WaitForLeader(ctx); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := n.DB().ExecContext(ctx, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)"); err != nil {
+		b.Fatal(err)
+	}
+	i := 0
+	for b.Loop() {
+		i++
+		if _, err := n.ExecBatch(ctx,
+			Statement{SQL: "INSERT INTO t VALUES(?, 0)", Args: []any{i}},
+			Statement{SQL: "UPDATE t SET v = v + 1 WHERE id = ?", Args: []any{i}},
+		); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

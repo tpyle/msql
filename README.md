@@ -69,6 +69,7 @@ The [wiki](wiki/Home.md) covers these in detail.
 - [Configuration reference](wiki/Configuration.md)
 - [Clustering and membership](wiki/Clustering.md)
 - [Transactions and consistency](wiki/Transactions-and-Consistency.md)
+- [Running across regions](wiki/Geo-Replication.md)
 - [Limitations](wiki/Limitations.md)
 - [Operations](wiki/Operations.md)
 - [Running in a Kubernetes StatefulSet](wiki/Kubernetes.md) (or use [kmsql](https://github.com/tpyle/kmsql), which does it for you)
@@ -80,6 +81,7 @@ Runnable programs are in [examples/](examples):
 | `examples/single` | One node, plain `database/sql` usage |
 | `examples/cluster` | Three nodes in one process: replication, a transaction, leave, late join |
 | `examples/migrations` | Shared schema migrations |
+| `examples/geo` | A voting region plus a read replica: bounded staleness, atomic batch, leadership transfer, recovery after losing the voters |
 | `examples/kvserver` | A replicated key-value HTTP service, one process per node |
 | `examples/crud` | A REST CRUD service deployed as three containers with Docker Compose |
 

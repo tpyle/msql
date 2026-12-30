@@ -311,24 +311,40 @@ func (r readTx) Query(ctx context.Context, stmt command.Statement) (Rows, error)
 func (r readTx) Commit(context.Context) error { return r.sess.End() }
 func (r readTx) Rollback() error              { return r.sess.End() }
 
-// Begin opens a transaction.
-//
-// With localReadOnly true the transaction reads a consistent snapshot of
-// the local database and rejects writes. Otherwise it is an interactive
-// read-write transaction executed on the leader: statements observe the
-// transaction's own writes and nothing becomes visible to others until
-// Commit. Only one read-write transaction runs in the cluster at a time.
-func (c *Cluster) Begin(ctx context.Context, localReadOnly bool) (Tx, error) {
+// BeginRead opens a read-only transaction on a consistent snapshot of the
+// local database. It involves no other node. With a positive maxStaleness
+// it fails with an ErrStale error when this node last heard from the
+// leader longer ago than that; unlike a single query it is not handed to
+// the leader, where it would have to run as a read-write transaction and
+// hold the cluster-wide write lock.
+func (c *Cluster) BeginRead(ctx context.Context, maxStaleness time.Duration) (Tx, error) {
 	if c.closed.Load() {
 		return nil, errClosed
 	}
+	if c.stale(maxStaleness) {
+		return nil, c.errStale(maxStaleness, "a local transaction would read outdated data")
+	}
+	c.awaitWrites(ctx)
+	sess, err := c.store.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return readTx{sess}, nil
+}
+
+// Begin opens a transaction.
+//
+// With localReadOnly true it behaves like BeginRead without a staleness
+// bound. Otherwise it is an interactive read-write transaction executed on
+// the leader: statements observe the transaction's own writes and nothing
+// becomes visible to others until Commit. Only one read-write transaction
+// runs in the cluster at a time.
+func (c *Cluster) Begin(ctx context.Context, localReadOnly bool) (Tx, error) {
 	if localReadOnly {
-		c.awaitWrites(ctx)
-		sess, err := c.store.BeginRead(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return readTx{sess}, nil
+		return c.BeginRead(ctx, 0)
+	}
+	if c.closed.Load() {
+		return nil, errClosed
 	}
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()

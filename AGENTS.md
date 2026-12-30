@@ -11,7 +11,9 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `node.go` | `Open`, `Node` and its membership/status methods. |
 | `options.go` | All `With...` options and the private `config` struct. |
 | `driver.go` | `database/sql/driver` implementation (connector, conn, stmt, tx, rows, result). |
-| `consistency.go` | `ReadConsistency`, `WithConsistency`. |
+| `consistency.go` | `ReadConsistency`, `WithConsistency`, `WithStaleness`. |
+| `batch.go` | `Statement`, `Node.ExecBatch` (atomic multi-statement write in one round trip). |
+| `recover.go` | `Recover`: offline rewrite of a node into a one-member cluster. |
 | `errors.go` | Public sentinel errors, `SQLError`, `convertErr` (internal -> public errors). |
 | `migrations.go` | `Migration`, `WithMigrations` logic, `MigrationsTable`. |
 | `discovery/` | `Discoverer` interface, `Static`, `DNS`, `Func`. No dependency on the rest. |
@@ -19,8 +21,8 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 | `internal/store/` | SQLite wrapper (`modernc.org/sqlite`): `Apply` (atomic batch), `Query` (read-only conn), `Session` (interactive write tx), `ReadSession`, `Snapshot`/`Restore`. `conn.go` is a raw driver connection with a prepared statement cache, and the single write connection (`writer`). `pool.go` is the read connection pool and streaming `Rows`. `check.go` is the lexical determinism / unsupported-statement check. |
 | `internal/fsm/` | `raft.FSM` and `raft.BatchingFSM` over a `Store` interface; tracks the applied index (`WaitApplied`); snapshot stream = 12 byte header + SQLite file. |
 | `internal/transport/` | One TCP listener per node; handshake (mutual HMAC over a shared secret, optional TLS) selects a Raft stream or an RPC stream. Provides the `raft.StreamLayer`. |
-| `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove). |
-| `examples/` | `single`, `cluster` (3 nodes in one process), `migrations`, `kvserver` (multi-process HTTP service), `crud` (REST service with `Dockerfile` and `docker-compose.yml`; build context is the repository root, see `.dockerignore`). |
+| `internal/cluster/` | The engine. `cluster.go` (startup, Raft wiring, close), `exec.go` (leader routing, execute, query), `tx.go` (leader/remote/read-only transactions), `rpc.go` (gob request/reply protocol, connection pool, server loop), `membership.go` (join, leave, remove, leadership transfer), `recover.go` (offline `raft.RecoverCluster`). |
+| `examples/` | `single`, `cluster` (3 nodes in one process), `geo` (voters plus a replica: staleness bound, batch, transfer, recovery), `migrations`, `kvserver` (multi-process HTTP service), `crud` (REST service with `Dockerfile` and `docker-compose.yml`; build context is the repository root, see `.dockerignore`). |
 | `wiki/` | User documentation. Keep in sync with behaviour changes. Published to the GitHub wiki by `.github/workflows/wiki.yaml`, so link between pages as `Page.md` and to anything outside `wiki/` with a full URL. |
 | `.github/` | `workflows/auto.yaml` (tidy, gofmt, vet, CGO-free build, race tests, one iteration of every benchmark, golangci-lint; job name `Test and Lint`), `workflows/wiki.yaml`, `dependabot.yml`, `CODEOWNERS`. |
 
@@ -125,6 +127,25 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
 - `ErrResultUnknown` is returned only when a write may have reached the
   leader. Idle pooled connections are watched (`peerConn.watchIdle`) so a
   connection closed by a dead leader is not reused for a write.
+- Geo scope: the library supports one leader with voters close together
+  and non-voting replicas elsewhere (`wiki/Geo-Replication.md`). Local
+  writes in every region (per-region Raft groups) and multi-writer
+  replication deliberately live outside this module. Choosing where the
+  leader runs is also left to the caller; `TransferLeadership` is only the
+  primitive, because the Raft configuration carries no per-node metadata
+  to base a placement policy on.
+- The staleness bound (`WithMaxStaleness`, `Cluster.stale`) compares
+  against `raft.LastContact`, so it bounds contact with the leader, not
+  apply lag. A stale query makes one attempt at the leader
+  (`staleRead`) and never waits in `forLeader`, so a cut-off replica
+  fails fast. A stale read-only transaction fails instead of moving to
+  the leader, where it would take the write lock.
+- `Recover` is a function, not an `Open` option, so that it cannot be left
+  in a deployment's configuration and run on every start. It needs the
+  node's future address without listening (`transport.AdvertiseFor`) and
+  opens the Raft log with a lock timeout so a running node is detected.
+  There is no cluster identity in the handshake; the documented fence
+  against returning old members is a new shared secret.
 - Internal errors are `*command.Error`; only the root package converts them
   to public errors (`convertErr`).
 
@@ -159,6 +180,9 @@ machine were built with an older Go and cannot analyse this module; use
 `go run ...@latest` as above.
 
 Integration tests start real nodes on loopback with 150ms Raft timeouts and
-take about 30 seconds in total under the race detector. Tests that restart a
+take about 30 seconds in total under the race detector. The development
+machine has no C headers, so `-race` (which needs cgo) only works in a
+container (`golang` image, repository mounted); everything else runs
+natively with `CGO_ENABLED=0`. Tests that restart a
 node need a fixed port (`freeAddr` / `freePort` helpers) because the Raft
 address must stay the same.

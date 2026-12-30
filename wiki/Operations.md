@@ -6,8 +6,10 @@
   acknowledgements without adding much safety.
 - Add `WithNonVoter()` replicas for read capacity or for instances that
   come and go.
-- Nodes should be close to each other on the network. The latency of a
+- Voters should be close to each other on the network. The latency of a
   write is at least one round trip from the leader to the nearest majority.
+  Replicas can be anywhere. See
+  [Running across regions](Geo-Replication.md).
 
 ## Security
 
@@ -59,6 +61,9 @@ Useful signals to export from your application:
   agree.
 - A cheap linearizable query (`SELECT 1` with `ReadLinearizable`) verifies
   that the node can reach a functioning leader.
+- `node.LeaderContact()` tells how long ago the node last heard from the
+  leader. A replica that has been out of contact for long is serving old
+  data.
 - `db.PingContext` only verifies that the local node is running.
 
 ## Rolling restarts and upgrades
@@ -74,7 +79,23 @@ different protocol versions refuse each other's connections rather than
 risk applying writes differently, so such an upgrade cannot be done one
 node at a time: stop all nodes, then start them with the new version. Data
 directories written by older versions remain readable. The protocol changed
-after v0.1.0.
+after v0.1.0 and again after v0.2.1.
+
+## Moving the leader
+
+`node.TransferLeadership(ctx, id)` hands leadership to a chosen voter, or
+to the most current one when the ID is empty. Use it before taking the
+leader down for maintenance, or to keep the leader near the writers.
+Writes pause for a moment and open read-write transactions fail with
+`msql.ErrLeadershipLost`.
+
+## Losing the majority
+
+A cluster without a majority of its voters accepts no writes. If the
+missing voters will return, wait for them. If they are gone for good,
+`msql.Recover` continues the cluster from one surviving node; the
+procedure and its cost are described in
+[Running across regions](Geo-Replication.md#after-losing-the-voting-region).
 
 ## Performance
 
@@ -102,8 +123,8 @@ hardware. What to expect:
 - **A linearizable read** costs a round trip from the leader to a majority,
   and one more hop when issued on a follower.
 - **A transaction** started on a follower sends every statement to the
-  leader. Prefer single `Exec` calls with several statements where the
-  logic allows it.
+  leader. Prefer `ExecBatch`, or single `Exec` calls with several
+  statements, where the logic allows it.
 
 ## Scaling down
 

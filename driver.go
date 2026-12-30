@@ -107,7 +107,7 @@ func (c *conn) ResetSession(context.Context) error {
 // Ping implements driver.Pinger. It verifies that the node is running; it
 // does not require a leader.
 func (c *conn) Ping(ctx context.Context) error {
-	rows, err := c.n.c.Query(ctx, command.Statement{SQL: "SELECT 1"}, false)
+	rows, err := c.n.c.Query(ctx, command.Statement{SQL: "SELECT 1"}, cluster.ReadOptions{})
 	if err != nil {
 		return convertErr(err)
 	}
@@ -124,13 +124,19 @@ func (c *conn) Begin() (driver.Tx, error) {
 // Read-write transactions run on the leader and are serializable, which
 // satisfies every isolation level. A transaction started with
 // sql.TxOptions.ReadOnly under ReadLocal consistency reads a stable
-// snapshot of the local database instead and involves no other node.
+// snapshot of the local database instead and involves no other node; it
+// fails with ErrStale when the node exceeds its staleness bound.
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if c.tx != nil {
 		return nil, errors.New("msql: a transaction is already open on this connection")
 	}
-	local := opts.ReadOnly && consistencyFrom(ctx, c.n.consistency) == ReadLocal
-	t, err := c.n.c.Begin(ctx, local)
+	var t cluster.Tx
+	var err error
+	if opts.ReadOnly && consistencyFrom(ctx, c.n.consistency) == ReadLocal {
+		t, err = c.n.c.BeginRead(ctx, stalenessFrom(ctx, c.n.maxStaleness))
+	} else {
+		t, err = c.n.c.Begin(ctx, false)
+	}
 	if err != nil {
 		return nil, convertErr(err)
 	}
@@ -171,7 +177,10 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if c.tx != nil {
 		r, err = c.tx.Query(ctx, s)
 	} else {
-		r, err = c.n.c.Query(ctx, s, consistencyFrom(ctx, c.n.consistency) == ReadLinearizable)
+		r, err = c.n.c.Query(ctx, s, cluster.ReadOptions{
+			Linearizable: consistencyFrom(ctx, c.n.consistency) == ReadLinearizable,
+			MaxStaleness: stalenessFrom(ctx, c.n.maxStaleness),
+		})
 	}
 	if err != nil {
 		return nil, convertErr(err)

@@ -1,6 +1,9 @@
 package msql
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // ReadConsistency selects how fresh the data returned by a query must be.
 type ReadConsistency int
@@ -42,6 +45,22 @@ func WithConsistency(ctx context.Context, level ReadConsistency) context.Context
 func consistencyFrom(ctx context.Context, fallback ReadConsistency) ReadConsistency {
 	if level, ok := ctx.Value(consistencyKey{}).(ReadConsistency); ok {
 		return level
+	}
+	return fallback
+}
+
+type stalenessKey struct{}
+
+// WithStaleness returns a context that overrides the node's staleness
+// bound (see WithMaxStaleness) for the queries and transactions started
+// with it. A bound of zero or less removes the limit.
+func WithStaleness(ctx context.Context, bound time.Duration) context.Context {
+	return context.WithValue(ctx, stalenessKey{}, bound)
+}
+
+func stalenessFrom(ctx context.Context, fallback time.Duration) time.Duration {
+	if bound, ok := ctx.Value(stalenessKey{}).(time.Duration); ok {
+		return bound
 	}
 	return fallback
 }

@@ -133,6 +133,63 @@ func (c *Cluster) leaderRemove(id string) *reply {
 	return &reply{}
 }
 
+// leaderTransfer hands leadership to the voter with the given ID, or to
+// the most up to date voter when id is empty. Naming the current leader
+// succeeds without doing anything.
+func (c *Cluster) leaderTransfer(id string) *reply {
+	var f raft.Future
+	switch id {
+	case "":
+		f = c.raft.LeadershipTransfer()
+	case c.cfg.NodeID:
+		return &reply{}
+	default:
+		cf := c.raft.GetConfiguration()
+		if err := cf.Error(); err != nil {
+			return &reply{Err: mapRaftErr(err, "")}
+		}
+		var target *raft.Server
+		for _, srv := range cf.Configuration().Servers {
+			if string(srv.ID) == id {
+				target = &srv
+				break
+			}
+		}
+		switch {
+		case target == nil:
+			return &reply{Err: command.Errorf(command.ErrInternal, "cannot make %q the leader: it is not a member of the cluster", id)}
+		case target.Suffrage != raft.Voter:
+			return &reply{Err: command.Errorf(command.ErrInternal, "cannot make %q the leader: it is not a voter", id)}
+		}
+		f = c.raft.LeadershipTransferToServer(target.ID, target.Address)
+	}
+	if err := f.Error(); err != nil {
+		if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrRaftShutdown) {
+			return &reply{Err: mapRaftErr(err, "")}
+		}
+		return &reply{Err: command.Errorf(command.ErrInternal, "leadership was not transferred: %v", err)}
+	}
+	c.log.Info("leadership transferred", "to", id)
+	return &reply{}
+}
+
+// TransferLeadership makes the voter with the given ID the leader, or the
+// most up to date voter other than the current leader when id is empty.
+// It can be called on any node and returns once the current leader has
+// handed over; the other nodes learn of the new leader moments later.
+// Writes are held back briefly during the handover and interactive
+// transactions open on the old leader are rolled back.
+func (c *Cluster) TransferLeadership(ctx context.Context, id string) error {
+	// Repeating a transfer to a named node is harmless; repeating one to
+	// "any other node" would move leadership a second time.
+	_, err := c.route(ctx, &request{Op: opTransfer, ID: id}, id != "")
+	if command.IsKind(err, command.ErrResultUnknown) {
+		return command.Errorf(command.ErrResultUnknown,
+			"connection to the leader failed during the handover; leadership may or may not have moved")
+	}
+	return err
+}
+
 // Members lists the servers of the cluster as known to this node.
 func (c *Cluster) Members() ([]Member, error) {
 	cf := c.raft.GetConfiguration()

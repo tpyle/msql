@@ -36,6 +36,11 @@ var (
 	// ErrTimeout means an operation did not complete in time, for example
 	// while waiting for a running transaction to finish.
 	ErrTimeout = errors.New("msql: operation timed out")
+	// ErrStale means a read was refused because the node has been out of
+	// contact with the leader for longer than the bound set with
+	// WithMaxStaleness or WithStaleness, and the leader could not answer
+	// in its place. Reading with a larger bound, or none, still works.
+	ErrStale = errors.New("msql: local data is too old")
 	// ErrClosed means the node has been shut down.
 	ErrClosed = errors.New("msql: node is closed")
 )
@@ -90,6 +95,8 @@ func convertErr(err error) error {
 		return wrap(ErrClosed)
 	case command.ErrTimeout:
 		return wrap(ErrTimeout)
+	case command.ErrStale:
+		return wrap(ErrStale)
 	default:
 		return errors.New("msql: " + ce.Msg)
 	}

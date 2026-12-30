@@ -170,6 +170,8 @@ func (c *Cluster) serve(ctx context.Context, req *request) *reply {
 		return c.leaderJoin(req.ID, req.Addr, req.Voter)
 	case opRemove:
 		return c.leaderRemove(req.ID)
+	case opTransfer:
+		return c.leaderTransfer(req.ID)
 	default:
 		return &reply{Err: command.Errorf(command.ErrInternal, "unknown request type %d", req.Op)}
 	}
@@ -357,17 +359,98 @@ func (c *Cluster) waitLocal(ctx context.Context, index uint64) {
 	_ = c.fsm.WaitApplied(ctx, index)
 }
 
-// Query runs a single statement and returns its rows. With linearizable
-// false the statement is served from the local database, which may lag
-// slightly behind the leader. With linearizable true the result reflects
-// every write acknowledged before the call. A statement that modifies the
-// database (such as INSERT ... RETURNING) is replicated like any write.
-func (c *Cluster) Query(ctx context.Context, stmt command.Statement, linearizable bool) (Rows, error) {
+// ReadOptions selects how a query is served.
+type ReadOptions struct {
+	// Linearizable makes the result reflect every write acknowledged
+	// before the call. The query is served by the leader.
+	Linearizable bool
+	// MaxStaleness, when positive, limits how long ago this node may last
+	// have heard from the leader for a query to be served from the local
+	// database. It is ignored for linearizable queries.
+	MaxStaleness time.Duration
+}
+
+// isStale reports whether a node that last heard from the leader at last
+// exceeds the staleness bound at time now. The leader is never stale, and
+// a bound of zero or less disables the check. A node that never heard from
+// a leader has a zero last and is stale under every bound.
+func isStale(isLeader bool, last, now time.Time, bound time.Duration) bool {
+	if bound <= 0 || isLeader {
+		return false
+	}
+	return last.IsZero() || now.Sub(last) > bound
+}
+
+// stale reports whether this node last heard from the leader longer ago
+// than bound. Contact says nothing about how far the local database is
+// behind: a node working through a backlog is in contact and not stale.
+func (c *Cluster) stale(bound time.Duration) bool {
+	if bound <= 0 {
+		return false
+	}
+	return isStale(c.IsLeader(), c.raft.LastContact(), time.Now(), bound)
+}
+
+// LeaderContact returns how long ago this node last heard from the leader.
+// It is zero on the leader itself. ok is false when the node has not heard
+// from a leader since it started.
+func (c *Cluster) LeaderContact() (age time.Duration, ok bool) {
+	if c.IsLeader() {
+		return 0, true
+	}
+	last := c.raft.LastContact()
+	if last.IsZero() {
+		return 0, false
+	}
+	return time.Since(last), true
+}
+
+func (c *Cluster) errStale(bound time.Duration, why string) *command.Error {
+	return command.Errorf(command.ErrStale,
+		"the node has been out of contact with the leader for longer than %s and %s", bound, why)
+}
+
+// staleRead serves a query for a node that exceeded its staleness bound by
+// asking the leader once. It does not wait for a leader to appear: a node
+// that cannot reach one fails right away, so that a cut-off replica
+// answers quickly instead of holding every reader until its deadline.
+func (c *Cluster) staleRead(ctx context.Context, stmt command.Statement, bound time.Duration) (Rows, error) {
+	_, addr := c.Leader()
+	if addr == "" || addr == c.trans.Addr() {
+		return nil, c.errStale(bound, "no leader is known")
+	}
+	ctx, cancel := c.opContext(ctx)
+	defer cancel()
+	rep, _, err := c.callAddr(ctx, addr, &request{Op: opQuery, Stmt: stmt})
+	switch {
+	case err != nil:
+		return nil, c.errStale(bound, "the leader could not be reached: "+err.Error())
+	case rep.Err == nil:
+		return newBufferedRows(rep.Rows), nil
+	case store.IsReadOnly(rep.Err):
+		return c.queryAsWrite(ctx, stmt)
+	case command.IsKind(rep.Err, command.ErrSQL):
+		return nil, rep.Err
+	default:
+		return nil, c.errStale(bound, "the leader could not answer: "+rep.Err.Msg)
+	}
+}
+
+// Query runs a single statement and returns its rows. By default the
+// statement is served from the local database, which may lag slightly
+// behind the leader; opts can ask for a linearizable result or bound how
+// long the node may have been out of contact with the leader. A statement
+// that modifies the database (such as INSERT ... RETURNING) is replicated
+// like any write.
+func (c *Cluster) Query(ctx context.Context, stmt command.Statement, opts ReadOptions) (Rows, error) {
 	if c.closed.Load() {
 		return nil, errClosed
 	}
-	if linearizable {
+	if opts.Linearizable {
 		return c.queryLinearizable(ctx, stmt)
+	}
+	if c.stale(opts.MaxStaleness) {
+		return c.staleRead(ctx, stmt, opts.MaxStaleness)
 	}
 	if c.pendingWrite() != 0 {
 		if rows, done, err := c.freshRead(ctx, stmt); done {

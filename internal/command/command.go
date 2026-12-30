@@ -176,6 +176,9 @@ const (
 	ErrClosed
 	// ErrTimeout means the operation did not finish in time.
 	ErrTimeout
+	// ErrStale means the node has been out of contact with the leader for
+	// longer than the caller allows.
+	ErrStale
 )
 
 // Error is a structured error that survives being sent between nodes.
