@@ -158,8 +158,23 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
   in a deployment's configuration and run on every start. It needs the
   node's future address without listening (`transport.AdvertiseFor`) and
   opens the Raft log with a lock timeout so a running node is detected.
-  There is no cluster identity in the handshake; the documented fence
-  against returning old members is a new shared secret.
+  It gives the node a new cluster identity.
+- Cluster identity (`internal/cluster/identity.go`,
+  `transport.ClusterID`): a random ID minted at bootstrap and by
+  `Recover`, kept in `<DataDir>/cluster-id` and sent, authenticated, in
+  every handshake. Different IDs never connect. When only one end has an
+  ID, requests are allowed and replication is refused
+  (`transport.compatible`). A node without Raft state asks for the ID
+  (`opIdentify`, answered by every node) before it joins, so it has it
+  before the leader replicates to it; a node with state never takes one
+  over, and `opJoin` is refused unless the IDs are equal. Without this
+  the former members of a recovered cluster, which still list the
+  recovered node at its address, drew it back in and both sides ended up
+  with each other's writes (`TestRecoveredNodeIgnoresFormerMembers`).
+  Clusters from before v0.4.0 have no ID until recovered; the rules above
+  are what protects a node recovered from such a cluster.
+- Values of `command.ErrKind` cross the wire: append new kinds at the
+  end.
 - Internal errors are `*command.Error`; only the root package converts them
   to public errors (`convertErr`).
 

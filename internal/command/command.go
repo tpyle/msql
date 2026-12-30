@@ -179,6 +179,9 @@ const (
 	// ErrStale means the node has been out of contact with the leader for
 	// longer than the caller allows.
 	ErrStale
+	// ErrWrongCluster means the node or its peer belongs to a different
+	// cluster.
+	ErrWrongCluster
 )
 
 // Error is a structured error that survives being sent between nodes.

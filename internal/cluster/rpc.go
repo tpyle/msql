@@ -37,6 +37,9 @@ const (
 	opRemove
 	// opTransfer hands leadership to another voter.
 	opTransfer
+	// opIdentify returns the identity of the node's cluster. Every node
+	// answers it, not only the leader.
+	opIdentify
 )
 
 // request is the message sent from one node to another. A connection
@@ -50,6 +53,9 @@ type request struct {
 	ID    string
 	Addr  string
 	Voter bool
+	// ClusterID is the identity of the cluster the sender of an opJoin
+	// takes itself to be a member of.
+	ClusterID string
 }
 
 // reply answers a request.
@@ -61,6 +67,8 @@ type reply struct {
 	// Index is the Raft log index the caller should wait for locally to
 	// observe the effect of the request.
 	Index uint64
+	// ClusterID answers opIdentify.
+	ClusterID string
 }
 
 func errReply(err error) *reply { return &reply{Err: command.AsError(err)} }

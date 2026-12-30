@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"github.com/tpyle/msql/internal/command"
+	"github.com/tpyle/msql/internal/transport"
 )
 
 // joinTargets returns the addresses to contact for joining, excluding this
@@ -37,28 +38,54 @@ func (c *Cluster) joinTargets(ctx context.Context) []string {
 
 // join asks an existing member to add this node to the cluster, retrying
 // until ctx is done. It returns the leader's applied index at join time.
+//
+// A node without state first takes over the identity of the cluster it is
+// about to join. A node with state keeps its own, and is turned away by
+// any other cluster; when every address belongs to another cluster there
+// is nothing to wait for and join fails at once.
 func (c *Cluster) join(ctx context.Context) (uint64, error) {
-	req := &request{Op: opJoin, ID: c.cfg.NodeID, Addr: c.trans.Addr(), Voter: !c.cfg.NonVoter}
 	lastErr := errors.New("no addresses to join")
 	backoff := 20 * time.Millisecond
 	for {
-		for _, addr := range c.joinTargets(ctx) {
+		targets := c.joinTargets(ctx)
+		foreign := 0
+		for _, addr := range targets {
+			if !c.hasState {
+				if err := c.adoptClusterID(ctx, addr); err != nil {
+					lastErr = fmt.Errorf("%s: %w", addr, err)
+					continue
+				}
+			}
+			req := &request{
+				Op: opJoin, ID: c.cfg.NodeID, Addr: c.trans.Addr(), Voter: !c.cfg.NonVoter,
+				ClusterID: c.ClusterID(),
+			}
 			// Follow at most a few redirects to the leader.
 			for hop := 0; hop < 3 && addr != ""; hop++ {
 				rep, _, err := c.callAddr(ctx, addr, req)
 				if err != nil {
 					lastErr = fmt.Errorf("%s: %w", addr, err)
+					if errors.Is(err, transport.ErrWrongCluster) {
+						foreign++
+					}
 					break
 				}
 				if rep.Err == nil {
 					return rep.Index, nil
 				}
 				lastErr = fmt.Errorf("%s: %w", addr, rep.Err)
+				if command.IsKind(rep.Err, command.ErrWrongCluster) {
+					foreign++
+				}
 				if !isNotLeader(rep.Err) || rep.Err.Leader == addr {
 					break
 				}
 				addr = rep.Err.Leader
 			}
+		}
+		if len(targets) > 0 && foreign == len(targets) {
+			return 0, command.Errorf(command.ErrWrongCluster,
+				"this node has data of a different cluster than the one it was told to join; erase its data directory to let it join as a new node (last error: %v)", lastErr)
 		}
 		select {
 		case <-ctx.Done():

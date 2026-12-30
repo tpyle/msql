@@ -25,9 +25,10 @@ const recoverLockWait = 2 * time.Second
 //
 // The node must not be running. Everything in its log is treated as
 // committed, including writes that were never acknowledged, and writes the
-// node had not received yet are lost. Nothing stops the former members
-// from running on with their own state, so they must not be started again
-// with their old data.
+// node had not received yet are lost. The node gets a new cluster
+// identity, so the former members, should they run on with their own
+// state, can no longer reach it; they remain a cluster of their own and
+// must not be put back into service with their old data.
 //
 // Recover works on what the data directory holds. It fails for an
 // in-memory node and for a directory without Raft state. The bind address
@@ -58,6 +59,17 @@ func Recover(cfg Config) error {
 	}
 	if !hasState {
 		return fmt.Errorf("cluster: recover: %s holds no node state", cfg.DataDir)
+	}
+
+	// The node gets a new identity first. Should the rewrite below fail
+	// half way, the node is then cut off from its former cluster rather
+	// than a member of it with altered state.
+	id, err := transport.NewClusterID()
+	if err != nil {
+		return fmt.Errorf("cluster: recover: %w", err)
+	}
+	if err := storeClusterID(cfg.DataDir, id); err != nil {
+		return err
 	}
 
 	// Raft replays the log into a state machine to take the snapshot the

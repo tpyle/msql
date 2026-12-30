@@ -172,14 +172,18 @@ If it is not coming back, continue on a surviving node:
    It rewrites the node's data directory so that the node is the only
    member of its cluster, and returns. The node needs a data directory and
    a bind address with a fixed port.
-3. Start the node normally, without `WithNonVoter` and with a **new shared
-   secret**. It becomes the leader and accepts writes.
+3. Start the node normally, without `WithNonVoter`. It becomes the leader
+   and accepts writes.
 4. Erase the data directories of the other survivors and start them with
-   `WithJoin` pointing at the recovered node and with the new secret. Add
-   voters until there are three again.
-5. Make sure the lost nodes never start again with their old data. If one
-   does, it cannot connect to the new cluster because of the new secret;
-   erase it and let it join like a new node.
+   `WithJoin` pointing at the recovered node. Add voters until there are
+   three again.
+5. Keep the lost nodes from serving their old data. `Recover` gives the
+   node a new cluster identity, so nodes of the lost region that come
+   back cannot reach the recovered cluster or draw it back in. One that
+   is told to join it is refused and logs an error. They do still form the old cluster among
+   themselves, and a program attached to them would read and write the
+   old data. Erase their data directories and let them join as new
+   nodes.
 
 What this costs: writes that the lost region had acknowledged but not yet
 sent to the survivor are gone, and writes the survivor had received but

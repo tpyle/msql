@@ -26,10 +26,11 @@ import (
 //   - Writes the node had received but that were never acknowledged take
 //     effect.
 //   - The lost nodes are not told. If they come back with their old data
-//     they still form the old cluster, with different contents. Erase
-//     their data before reusing them, and give the recovered cluster a new
-//     shared secret (WithSharedSecret) so that old and new nodes refuse to
-//     talk to each other.
+//     they still form the old cluster, with different contents. The
+//     recovered node gets a new cluster identity (see Node.ClusterID), so
+//     the two cannot reach each other, but programs connected to the old
+//     nodes would keep working with the old data. Erase their data before
+//     reusing them; they then join the recovered cluster as new nodes.
 //
 // While a majority of voters is merely unreachable, waiting for it loses
 // nothing and is the better choice.

@@ -114,21 +114,21 @@ func TestServerRejectsBadClients(t *testing.T) {
 	var c2s, s2c bytes.Buffer
 	c2s.Write(magic[:])
 	c2s.Write([]byte{protocolVersion, StreamRPC})
-	c2s.Write(make([]byte, nonceSize))
+	c2s.Write(make([]byte, len(ClusterID{})+nonceSize))
 	c2s.Write(make([]byte, macSize))
-	if _, err := serverHandshake(rw{&c2s, &s2c}, secret); !errors.Is(err, ErrAuth) {
+	if _, err := serverHandshake(rw{&c2s, &s2c}, secret, ClusterID{}); !errors.Is(err, ErrAuth) {
 		t.Fatalf("expected ErrAuth, got %v", err)
 	}
 	// Wrong magic.
 	c2s.Reset()
-	c2s.Write(make([]byte, 6+nonceSize))
-	if _, err := serverHandshake(rw{&c2s, &s2c}, secret); err == nil {
+	c2s.Write(make([]byte, helloSize))
+	if _, err := serverHandshake(rw{&c2s, &s2c}, secret, ClusterID{}); err == nil {
 		t.Fatal("expected protocol error")
 	}
 	// Truncated hello.
 	c2s.Reset()
 	c2s.Write([]byte("MS"))
-	if _, err := serverHandshake(rw{&c2s, &s2c}, secret); err == nil {
+	if _, err := serverHandshake(rw{&c2s, &s2c}, secret, ClusterID{}); err == nil {
 		t.Fatal("expected read error")
 	}
 }
@@ -140,13 +140,15 @@ func TestClientRejectsBadStatus(t *testing.T) {
 	defer func() { _ = b.Close() }()
 	secret := []byte("k")
 	go func() {
-		hello := make([]byte, 6+nonceSize)
+		var none ClusterID
+		hello := make([]byte, helloSize)
 		_, _ = io.ReadFull(b, hello)
-		_, _ = b.Write(append(make([]byte, nonceSize), mac(secret, 's', hello[6:])...))
+		reply := append(make([]byte, nonceSize), none[:]...)
+		_, _ = b.Write(append(reply, mac(secret, 's', hello[6+len(none):], none[:])...))
 		_, _ = io.ReadFull(b, make([]byte, macSize))
 		_, _ = b.Write([]byte{1})
 	}()
-	if err := clientHandshake(a, secret, StreamRPC); !errors.Is(err, ErrAuth) {
+	if err := clientHandshake(a, secret, StreamRPC, ClusterID{}); !errors.Is(err, ErrAuth) {
 		t.Fatalf("expected ErrAuth, got %v", err)
 	}
 }
@@ -404,5 +406,149 @@ func TestDialCancelDuringHandshake(t *testing.T) {
 	}
 	if d := time.Since(began); d > 2*time.Second {
 		t.Fatalf("the dial returned after %s", d)
+	}
+}
+
+func TestClusterIDText(t *testing.T) {
+	var none ClusterID
+	if !none.IsZero() || none.String() != "" {
+		t.Fatalf("zero ID: %q", none.String())
+	}
+	id, err := NewClusterID()
+	if err != nil || id.IsZero() || len(id.String()) != 32 {
+		t.Fatalf("got %q, %v", id, err)
+	}
+	other, _ := NewClusterID()
+	if other == id {
+		t.Fatal("two new IDs are equal")
+	}
+	back, err := ParseClusterID(id.String())
+	if err != nil || back != id {
+		t.Fatalf("got %q, %v", back, err)
+	}
+	if back, err := ParseClusterID(""); err != nil || !back.IsZero() {
+		t.Fatalf("got %q, %v", back, err)
+	}
+	for _, bad := range []string{"xyz", "abcd", id.String() + "00"} {
+		if _, err := ParseClusterID(bad); err == nil {
+			t.Errorf("%q must not parse", bad)
+		}
+	}
+}
+
+func TestCompatible(t *testing.T) {
+	var none ClusterID
+	a, b := ClusterID{1}, ClusterID{2}
+	tests := []struct {
+		name   string
+		stream byte
+		x, y   ClusterID
+		want   bool
+	}{
+		{"same, raft", StreamRaft, a, a, true},
+		{"same, rpc", StreamRPC, a, a, true},
+		{"neither set, raft", StreamRaft, none, none, true},
+		{"neither set, rpc", StreamRPC, none, none, true},
+		{"different, raft", StreamRaft, a, b, false},
+		{"different, rpc", StreamRPC, a, b, false},
+		{"one set, raft", StreamRaft, a, none, false},
+		{"one set, rpc", StreamRPC, a, none, true},
+	}
+	for _, tc := range tests {
+		if got := compatible(tc.stream, tc.x, tc.y); got != tc.want {
+			t.Errorf("%s: got %v", tc.name, got)
+		}
+		if got := compatible(tc.stream, tc.y, tc.x); got != tc.want {
+			t.Errorf("%s, reversed: got %v", tc.name, got)
+		}
+	}
+}
+
+// TestClusterIDHandshake dials between transports with every combination
+// of identities and checks who is let in.
+func TestClusterIDHandshake(t *testing.T) {
+	var none ClusterID
+	a, b := ClusterID{1}, ClusterID{2}
+	secret := []byte("s3cret")
+	tests := []struct {
+		name             string
+		client, server   ClusterID
+		stream           byte
+		wantWrongCluster bool
+	}{
+		{"same cluster, raft", a, a, StreamRaft, false},
+		{"same cluster, rpc", a, a, StreamRPC, false},
+		{"no identities, raft", none, none, StreamRaft, false},
+		{"different clusters, raft", a, b, StreamRaft, true},
+		{"different clusters, rpc", a, b, StreamRPC, true},
+		{"newcomer asks a cluster", none, a, StreamRPC, false},
+		{"cluster asks a newcomer", a, none, StreamRPC, false},
+		{"node without identity replicates to a cluster", none, a, StreamRaft, true},
+		{"cluster replicates to a node without identity", a, none, StreamRaft, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := listen(t, Config{Secret: secret, ClusterID: tc.server})
+			srv.Serve(echo)
+			cli := listen(t, Config{Secret: secret})
+			cli.SetClusterID(tc.client)
+			if cli.ClusterID() != tc.client {
+				t.Fatal("the identity was not stored")
+			}
+			conn, err := cli.Dial(context.Background(), srv.Addr(), tc.stream)
+			if err == nil {
+				_ = conn.Close()
+			}
+			if got := errors.Is(err, ErrWrongCluster); got != tc.wantWrongCluster || (err != nil && !got) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+	// The wrong secret is reported as such whatever the identities are.
+	srv := listen(t, Config{Secret: secret, ClusterID: a})
+	srv.Serve(echo)
+	cli := listen(t, Config{Secret: []byte("other"), ClusterID: b})
+	if _, err := cli.Dial(context.Background(), srv.Addr(), StreamRPC); !errors.Is(err, ErrAuth) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// TestServerReportsWrongCluster checks the accepting side on its own: a
+// client that ignores the server's identity is still turned away, and a
+// client cannot claim an identity it did not prove.
+func TestServerReportsWrongCluster(t *testing.T) {
+	secret := []byte("k")
+	mine, theirs := ClusterID{1}, ClusterID{2}
+	run := func(claimed, proven ClusterID) (byte, error) {
+		a, b := net.Pipe()
+		defer func() { _ = a.Close() }()
+		defer func() { _ = b.Close() }()
+		status := make(chan byte, 1)
+		go func() {
+			hello := append(append([]byte{}, magic[:]...), protocolVersion, StreamRaft)
+			hello = append(hello, claimed[:]...)
+			hello = append(hello, make([]byte, nonceSize)...)
+			_, _ = a.Write(hello)
+			reply := make([]byte, nonceSize+len(mine)+macSize)
+			_, _ = io.ReadFull(a, reply)
+			_, _ = a.Write(mac(secret, 'c', reply[:nonceSize], []byte{StreamRaft}, proven[:]))
+			var st [1]byte
+			if _, err := io.ReadFull(a, st[:]); err != nil {
+				st[0] = 0xff
+			}
+			status <- st[0]
+		}()
+		_, err := serverHandshake(b, secret, mine)
+		_ = b.Close()
+		return <-status, err
+	}
+	if st, err := run(theirs, theirs); !errors.Is(err, ErrWrongCluster) || st != statusWrongCluster {
+		t.Fatalf("got status %d, %v", st, err)
+	}
+	if st, err := run(mine, theirs); !errors.Is(err, ErrAuth) || st == statusOK {
+		t.Fatalf("a claimed identity must be proven: status %d, %v", st, err)
+	}
+	if st, err := run(mine, mine); err != nil || st != statusOK {
+		t.Fatalf("got status %d, %v", st, err)
 	}
 }

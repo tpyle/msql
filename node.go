@@ -160,6 +160,14 @@ func (n *Node) ID() string { return n.c.ID() }
 // address to pass to WithJoin on nodes that should join through this one.
 func (n *Node) Addr() string { return n.c.Addr() }
 
+// ClusterID returns the identity of the cluster the node belongs to. All
+// members of a cluster report the same value, and nodes of different
+// clusters refuse to talk to each other even when they share a secret.
+// The identity is created when a cluster is bootstrapped and replaced by
+// Recover. It is empty for a cluster created by a version of msql that
+// did not have identities, until that cluster is recovered.
+func (n *Node) ClusterID() string { return n.c.ClusterID() }
+
 // IsLeader reports whether the node currently is the cluster leader.
 func (n *Node) IsLeader() bool { return n.c.IsLeader() }
 
