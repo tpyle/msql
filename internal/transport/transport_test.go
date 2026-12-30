@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -337,5 +338,71 @@ func selfSigned(t *testing.T) *tls.Config {
 		ClientCAs:    pool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS13,
+	}
+}
+
+func TestAdvertiseFor(t *testing.T) {
+	tests := []struct {
+		bind, advertise, want, wantErr string
+	}{
+		{bind: "127.0.0.1:7000", want: "127.0.0.1:7000"},
+		{bind: "127.0.0.1:7000", advertise: "db.example:9000", want: "db.example:9000"},
+		{bind: ":7000", advertise: "db.example", want: "db.example:7000"},
+		{bind: "0.0.0.0:7000", advertise: "10.1.2.3", want: "10.1.2.3:7000"},
+		{bind: "127.0.0.1:0", wantErr: "fixed port"},
+		{bind: "nonsense", wantErr: "bind address"},
+		{bind: "127.0.0.1:7000", advertise: ":9000", wantErr: "no host"},
+	}
+	for _, tc := range tests {
+		got, err := AdvertiseFor(tc.bind, tc.advertise)
+		switch {
+		case tc.wantErr != "":
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("AdvertiseFor(%q, %q): got %q, %v", tc.bind, tc.advertise, got, err)
+			}
+		case err != nil || got != tc.want:
+			t.Errorf("AdvertiseFor(%q, %q) = %q, %v; want %q", tc.bind, tc.advertise, got, err, tc.want)
+		}
+	}
+	// Without an advertise address a wildcard bind resolves to some
+	// concrete address with the bound port.
+	got, err := AdvertiseFor(":7000", "")
+	if err != nil || !strings.HasSuffix(got, ":7000") || strings.HasPrefix(got, ":") || strings.HasPrefix(got, "0.0.0.0") {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+// TestDialCancelDuringHandshake checks that cancelling the context ends a
+// dial to a peer that accepts the connection and then says nothing.
+func TestDialCancelDuringHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := ln.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+	defer func() {
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	}()
+	cli := listen(t, Config{Secret: []byte("s3cret")})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	began := time.Now()
+	conn, err := cli.Dial(ctx, ln.Addr().String(), StreamRPC)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("the dial must fail")
+	}
+	if d := time.Since(began); d > 2*time.Second {
+		t.Fatalf("the dial returned after %s", d)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tpyle/msql/discovery"
+	"github.com/tpyle/msql/internal/cluster"
 	"github.com/tpyle/msql/internal/command"
 )
 
@@ -889,7 +890,7 @@ func TestRowsTypeSelection(t *testing.T) {
 	n := openCluster(t, 1)[0]
 	mustExec(t, n.DB(), "CREATE TABLE t(id INTEGER PRIMARY KEY)")
 	mustExec(t, n.DB(), "INSERT INTO t VALUES(5), (6)")
-	local, err := n.c.Query(testCtx(t), command.Statement{SQL: "SELECT id FROM t ORDER BY id"}, false)
+	local, err := n.c.Query(testCtx(t), command.Statement{SQL: "SELECT id FROM t ORDER BY id"}, cluster.ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

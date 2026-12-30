@@ -107,7 +107,7 @@ func drain(t testing.TB, rows Rows) [][]any {
 
 func query(t testing.TB, c *Cluster, linearizable bool, sql string, args ...any) [][]any {
 	t.Helper()
-	rows, err := c.Query(ctxT(t), stmt(sql, args...), linearizable)
+	rows, err := c.Query(ctxT(t), stmt(sql, args...), ReadOptions{Linearizable: linearizable})
 	if err != nil {
 		t.Fatalf("query %q on %s: %v", sql, c.ID(), err)
 	}
@@ -212,10 +212,10 @@ func TestSingleNode(t *testing.T) {
 	if !command.IsKind(err, command.ErrUnsupported) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.Query(ctx, stmt("SELECT nope"), false); !command.IsKind(err, command.ErrSQL) {
+	if _, err := c.Query(ctx, stmt("SELECT nope"), ReadOptions{}); !command.IsKind(err, command.ErrSQL) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.Query(ctx, stmt("SELECT nope"), true); !command.IsKind(err, command.ErrSQL) {
+	if _, err := c.Query(ctx, stmt("SELECT nope"), ReadOptions{Linearizable: true}); !command.IsKind(err, command.ErrSQL) {
 		t.Fatalf("got %v", err)
 	}
 	// Reads may use non-deterministic functions.
@@ -240,7 +240,7 @@ func TestSingleNode(t *testing.T) {
 	if _, err := c.Execute(ctx, &command.Batch{}); !command.IsKind(err, command.ErrClosed) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.Query(ctx, stmt("SELECT 1"), false); !command.IsKind(err, command.ErrClosed) {
+	if _, err := c.Query(ctx, stmt("SELECT 1"), ReadOptions{}); !command.IsKind(err, command.ErrClosed) {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := c.Begin(ctx, false); !command.IsKind(err, command.ErrClosed) {
@@ -283,7 +283,7 @@ func TestReplicationAndForwarding(t *testing.T) {
 	if len(got) != 1 || got[0][0] != "x" {
 		t.Fatalf("returning: %v", got)
 	}
-	if _, err := f.Query(ctxT(t), stmt("SELECT nope"), true); !command.IsKind(err, command.ErrSQL) {
+	if _, err := f.Query(ctxT(t), stmt("SELECT nope"), ReadOptions{Linearizable: true}); !command.IsKind(err, command.ErrSQL) {
 		t.Fatalf("got %v", err)
 	}
 
@@ -641,7 +641,7 @@ func TestNoLeader(t *testing.T) {
 	if !command.IsKind(err, command.ErrNoLeader) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := survivor.Query(context.Background(), stmt("SELECT 1"), true); !command.IsKind(err, command.ErrNoLeader) {
+	if _, err := survivor.Query(context.Background(), stmt("SELECT 1"), ReadOptions{Linearizable: true}); !command.IsKind(err, command.ErrNoLeader) {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := survivor.Begin(context.Background(), false); !command.IsKind(err, command.ErrNoLeader) {
@@ -1148,7 +1148,7 @@ func TestLocalReadAfterLeaderLoss(t *testing.T) {
 	f.noteWrite(pending)
 	read := func(ctx context.Context) (time.Duration, error) {
 		start := time.Now()
-		rows, err := f.Query(ctx, stmt("SELECT count(*) FROM t"), false)
+		rows, err := f.Query(ctx, stmt("SELECT count(*) FROM t"), ReadOptions{})
 		if err == nil {
 			_ = rows.Close()
 		}
@@ -1178,11 +1178,11 @@ func TestFreshReadErrors(t *testing.T) {
 	exec(t, f, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
 	behind := func() { f.noteWrite(f.fsm.AppliedIndex() + 1000) }
 	behind()
-	if _, err := f.Query(context.Background(), stmt("SELECT * FROM missing"), false); !command.IsKind(err, command.ErrSQL) {
+	if _, err := f.Query(context.Background(), stmt("SELECT * FROM missing"), ReadOptions{}); !command.IsKind(err, command.ErrSQL) {
 		t.Fatalf("got %v", err)
 	}
 	behind()
-	rows, err := f.Query(context.Background(), stmt("INSERT INTO t VALUES(7) RETURNING id"), false)
+	rows, err := f.Query(context.Background(), stmt("INSERT INTO t VALUES(7) RETURNING id"), ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

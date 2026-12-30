@@ -45,7 +45,10 @@ applications with modest write rates that need shared, consistent state,
 not high-volume OLTP.
 
 All writes go through a single leader, so adding nodes increases read
-capacity and fault tolerance, not write capacity.
+capacity and fault tolerance, not write capacity. For the same reason a
+write is only as fast as the path to the leader: there is no mode in which
+several regions accept writes independently. See
+[Running across regions](Geo-Replication.md).
 
 ## Result sets held in memory
 
@@ -71,7 +74,10 @@ replication.
 - Exactly one node must bootstrap a new cluster; nodes do not elect a
   bootstrapper among themselves.
 - Dead nodes are not removed automatically; call `Node.Remove`.
-- A cluster that permanently lost its majority cannot be repaired in place.
+- A cluster that permanently lost its majority does not repair itself.
+  `msql.Recover` continues it from one surviving node, at the cost of the
+  writes that node had not received; see
+  [Running across regions](Geo-Replication.md).
 
 ## Outcome of a write can be unknown
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tpyle/msql/internal/command"
 )
@@ -297,4 +298,246 @@ func TestPoolConcurrentReadersAndRestore(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// TestRestoreKeepsFilesForOpenReaders checks that a read connection taken
+// from the pool before a restore can still be used afterwards. Such a
+// connection opens the write-ahead log on its first query, for which
+// SQLite looks the database file up by name, so the replaced database
+// must stay on disk until its last connection is closed.
+func TestRestoreKeepsFilesForOpenReaders(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	mustApply(t, s, stmt("CREATE TABLE t(id INTEGER PRIMARY KEY)"), stmt("INSERT INTO t VALUES(1), (2), (3)"))
+	snap := t.TempDir() + "/snap"
+	if err := s.Snapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.handles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := old.read.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := s.Restore(f); err != nil {
+		t.Fatal(err)
+	}
+	// The replaced handles are closed in the background.
+	waitFor(t, "the old pool to close", func() bool {
+		old.read.mu.Lock()
+		defer old.read.mu.Unlock()
+		return old.read.closed
+	})
+	time.Sleep(50 * time.Millisecond)
+	if _, err := os.Stat(old.path); err != nil {
+		t.Fatalf("the replaced database was removed while a connection was open: %v", err)
+	}
+	rows, err := queryConn(context.Background(), c, stmt("SELECT count(*) FROM t"), func(healthy bool) { old.read.put(c, healthy) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if buf, err := rows.Buffer(); err != nil || buf.Data[0][0].I != 3 {
+		t.Fatalf("got %+v, %v", buf, err)
+	}
+	waitFor(t, "the replaced database to be removed", func() bool {
+		_, err := os.Stat(old.path)
+		return os.IsNotExist(err)
+	})
+}
+
+func waitFor(t *testing.T, what string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func isDrained(p *connPool) bool {
+	select {
+	case <-p.drained:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestPoolDrained checks that a closed pool reports being drained exactly
+// when its last connection, idle or in use, is gone.
+func TestPoolDrained(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	p := newConnPool(s.h.aux.Driver(), dsn(s.h.path, true))
+	var conns []*conn
+	for range 3 {
+		c, err := p.get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	p.put(conns[0], true)  // stays idle
+	p.put(conns[1], false) // closed on return
+	if p.live != 2 || isDrained(p) {
+		t.Fatalf("live %d, drained %v", p.live, isDrained(p))
+	}
+	p.close()
+	if p.live != 1 || isDrained(p) {
+		t.Fatalf("a connection is still in use: live %d, drained %v", p.live, isDrained(p))
+	}
+	p.close() // a second close changes nothing
+	if _, err := p.get(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+	p.put(conns[2], true)
+	if p.live != 0 || !isDrained(p) {
+		t.Fatalf("live %d, drained %v", p.live, isDrained(p))
+	}
+
+	// A pool without connections is drained as soon as it is closed, and
+	// a failed open does not count as a connection.
+	bad := newConnPool(s.h.aux.Driver(), "file:"+t.TempDir()+"/missing/db?mode=ro")
+	if _, err := bad.get(); err == nil {
+		t.Fatal("opening a database in a missing directory must fail")
+	}
+	if bad.live != 0 {
+		t.Fatalf("live %d after a failed open", bad.live)
+	}
+	bad.close()
+	if !isDrained(bad) {
+		t.Fatal("an empty pool must be drained once closed")
+	}
+}
+
+// TestReadConnClosedPool checks that a closed pool of the current database
+// ends a read instead of being retried forever.
+func TestReadConnClosedPool(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	s.h.read.close()
+	if _, _, err := s.readConn(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := s.Query(context.Background(), stmt("SELECT 1")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := s.BeginRead(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// TestCloseRemovesFilesAfterReaders checks that closing the store does not
+// wait for a result set that is still open, and that the files go away
+// once it is closed.
+func TestCloseRemovesFilesAfterReaders(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, stmt("CREATE TABLE t(id INTEGER PRIMARY KEY)"), stmt("INSERT INTO t VALUES(1)"))
+	path := s.h.path
+	rows, err := s.Query(context.Background(), stmt("SELECT id FROM t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the database must stay while a result set is open: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the database to be removed", func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	})
+
+	// Without readers the files are gone when Close returns.
+	s, err = Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = s.h.path
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// TestReopenSurvivesLateReader checks that a result set left open across
+// Close cannot delete the files of a store opened later in the same
+// directory: the files of the closed store are removed only when the
+// result set is closed, by which time the directory has a new owner.
+func TestReopenSurvivesLateReader(t *testing.T) {
+	dir := t.TempDir()
+	first, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, first, stmt("CREATE TABLE t(id INTEGER PRIMARY KEY)"), stmt("INSERT INTO t VALUES(1)"))
+	rows, err := first.Query(context.Background(), stmt("SELECT id FROM t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPool := first.h.read
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close() }()
+	mustApply(t, second, stmt("CREATE TABLE t(id INTEGER PRIMARY KEY)"), stmt("INSERT INTO t VALUES(1), (2)"))
+	if first.h.path == second.h.path {
+		t.Fatal("two stores must not share a file name")
+	}
+
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-firstPool.drained
+	time.Sleep(50 * time.Millisecond) // let the delayed removal run
+	if _, err := os.Stat(second.h.path); err != nil {
+		t.Fatalf("the new store lost its database: %v", err)
+	}
+	// A connection opened now must see the data, not an empty database.
+	for range second.h.read.maxIdle + 2 {
+		c, err := second.h.read.get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer second.h.read.put(c, true)
+		r, err := queryConn(context.Background(), c, stmt("SELECT count(*) FROM t"), func(bool) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf, err := r.Buffer(); err != nil || buf.Data[0][0].I != 2 {
+			t.Fatalf("got %+v, %v", buf, err)
+		}
+	}
 }

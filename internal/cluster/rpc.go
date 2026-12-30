@@ -35,6 +35,8 @@ const (
 	opJoin
 	// opRemove removes a server from the cluster.
 	opRemove
+	// opTransfer hands leadership to another voter.
+	opTransfer
 )
 
 // request is the message sent from one node to another. A connection
@@ -43,7 +45,8 @@ type request struct {
 	Op    op
 	Batch *command.Batch
 	Stmt  command.Statement
-	// ID, Addr and Voter describe the server for opJoin and opRemove.
+	// ID, Addr and Voter describe the server for opJoin, opRemove and
+	// opTransfer.
 	ID    string
 	Addr  string
 	Voter bool

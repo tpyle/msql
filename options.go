@@ -19,6 +19,7 @@ type config struct {
 	join              []string
 	discoverer        discovery.Discoverer
 	nonVoter          bool
+	maxStaleness      time.Duration
 	tls               *tls.Config
 	secret            []byte
 	logger            *slog.Logger
@@ -110,6 +111,25 @@ func WithLogger(l *slog.Logger) Option { return func(c *config) { c.logger = l }
 // is ReadLocal. It can be overridden per call with WithConsistency.
 func WithReadConsistency(level ReadConsistency) Option {
 	return func(c *config) { c.consistency = level }
+}
+
+// WithMaxStaleness limits how outdated a ReadLocal query or read-only
+// transaction may be. A node that last heard from the leader longer ago
+// than bound no longer answers from its own copy of the database: a query
+// is passed to the leader if one is known, and otherwise fails right away
+// with ErrStale, as does a read-only transaction. Without a bound, which
+// is the default, a node cut off from the cluster keeps serving the data
+// it has for as long as it runs. It can be overridden per call with
+// WithStaleness. The bound applies to reads only: a statement that writes,
+// such as INSERT ... RETURNING run as a query, is replicated as usual.
+//
+// The bound is on contact with the leader, which the leader keeps up with
+// heartbeats several times per heartbeat timeout; a bound below that
+// timeout sends reads to the leader for no reason. Contact does not mean
+// the node has applied everything: one that is working through a backlog,
+// for example right after joining, is in contact and still behind.
+func WithMaxStaleness(bound time.Duration) Option {
+	return func(c *config) { c.maxStaleness = bound }
 }
 
 // WithApplyTimeout bounds how long a single write, or the search for a

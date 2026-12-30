@@ -37,6 +37,7 @@ directory already holds state.
 | Option | Default | Meaning |
 |---|---|---|
 | `WithReadConsistency(level)` | `ReadLocal` | Default consistency of queries. |
+| `WithMaxStaleness(d)` | none | Longest time a node may be out of contact with the leader and still answer `ReadLocal` reads from its own data. See [Running across regions](Geo-Replication.md). |
 | `WithApplyTimeout(d)` | 10s | Limit for a single write, including waiting for a leader, when the context has no deadline. |
 | `WithTxTimeout(d)` | 30s | Maximum lifetime of a read-write transaction. Use the same value on all nodes. |
 | `WithMigrations(m...)` | none | Schema migrations applied by `Open`. |
@@ -53,6 +54,8 @@ directory already holds state.
 
 Use the same timeouts on all nodes. Lower heartbeat and election timeouts
 shorten failover but make spurious elections more likely on slow networks.
+For clusters whose voters are far apart see
+[Running across regions](Geo-Replication.md).
 
 ## Per-call settings
 
@@ -60,6 +63,9 @@ shorten failover but make spurious elections more likely on slow networks.
 ctx = msql.WithConsistency(ctx, msql.ReadLinearizable)
 rows, err := db.QueryContext(ctx, "SELECT ...")
 ```
+
+`msql.WithStaleness(ctx, d)` overrides `WithMaxStaleness` in the same way;
+a zero duration removes the bound for that call.
 
 A context deadline bounds an individual call and overrides
 `WithApplyTimeout`.

@@ -31,7 +31,7 @@ const (
 )
 
 const (
-	protocolVersion byte = 2
+	protocolVersion byte = 3
 	nonceSize            = 32
 	macSize              = sha256.Size
 	statusOK        byte = 0
@@ -143,6 +143,23 @@ func resolveAdvertise(bound net.Addr, advertise string, ifaces func() ([]net.Add
 		return net.JoinHostPort(ipn.IP.String(), port), nil
 	}
 	return net.JoinHostPort("127.0.0.1", port), nil
+}
+
+// AdvertiseFor returns the address a node listening on bind would give its
+// peers, without listening. bind must name a fixed port, because the
+// address has to be the one the node will have when it starts.
+func AdvertiseFor(bind, advertise string) (string, error) {
+	tcp, err := net.ResolveTCPAddr("tcp", bind)
+	if err != nil {
+		return "", fmt.Errorf("transport: bind address %q: %w", bind, err)
+	}
+	if tcp.Port == 0 {
+		return "", fmt.Errorf("transport: bind address %q needs a fixed port", bind)
+	}
+	if tcp.IP == nil {
+		tcp.IP = net.IPv4zero
+	}
+	return resolveAdvertise(tcp, advertise, net.InterfaceAddrs)
 }
 
 // Addr returns the address other nodes should use to reach this node.
@@ -257,8 +274,15 @@ func (t *Transport) Dial(ctx context.Context, addr string, stream byte) (net.Con
 	}
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
-	if err := clientHandshake(conn, t.cfg.Secret, stream); err != nil {
+	// A caller that gives up must not wait for a peer that accepted the
+	// connection and then stays silent.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	err = clientHandshake(conn, t.cfg.Secret, stream)
+	if !stop() || err != nil {
 		_ = conn.Close()
+		if err == nil {
+			err = ctx.Err()
+		}
 		return nil, fmt.Errorf("transport: handshake with %s: %w", addr, err)
 	}
 	_ = conn.SetDeadline(time.Time{})

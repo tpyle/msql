@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
+	"go.etcd.io/bbolt"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/tpyle/msql/internal/command"
@@ -250,18 +251,10 @@ func (c *Cluster) start() (hasState bool, err error) {
 		mem := raft.NewInmemStore()
 		logs, stable, snaps = mem, mem, raft.NewInmemSnapshotStore()
 	} else {
-		raftDir := filepath.Join(c.baseDir, "raft")
-		if err := os.MkdirAll(raftDir, 0o700); err != nil {
-			return false, fmt.Errorf("cluster: create raft directory: %w", err)
-		}
-		c.boltStore, err = raftboltdb.New(raftboltdb.Options{Path: filepath.Join(raftDir, "raft.db")})
-		if err != nil {
-			return false, fmt.Errorf("cluster: open raft log: %w", err)
+		if c.boltStore, snaps, err = openRaftStores(c.baseDir, logger, 0); err != nil {
+			return false, err
 		}
 		logs, stable = c.boltStore, c.boltStore
-		if snaps, err = raft.NewFileSnapshotStoreWithLogger(raftDir, 2, logger); err != nil {
-			return false, fmt.Errorf("cluster: open snapshot store: %w", err)
-		}
 	}
 
 	c.raftTrans = raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
@@ -295,6 +288,30 @@ func (c *Cluster) start() (hasState bool, err error) {
 	c.wg.Add(1)
 	go c.monitorLeadership()
 	return hasState, nil
+}
+
+// openRaftStores opens the durable Raft state kept below baseDir: the log
+// and vote in one file, and the snapshots. lockWait bounds the wait for
+// another process that has the log open; zero waits indefinitely.
+func openRaftStores(baseDir string, logger hclog.Logger, lockWait time.Duration) (*raftboltdb.BoltStore, raft.SnapshotStore, error) {
+	raftDir := filepath.Join(baseDir, "raft")
+	if err := os.MkdirAll(raftDir, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("cluster: create raft directory: %w", err)
+	}
+	opts := raftboltdb.Options{Path: filepath.Join(raftDir, "raft.db")}
+	if lockWait > 0 {
+		opts.BoltOptions = &bbolt.Options{Timeout: lockWait}
+	}
+	bolt, err := raftboltdb.New(opts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster: open raft log: %w", err)
+	}
+	snaps, err := raft.NewFileSnapshotStoreWithLogger(raftDir, 2, logger)
+	if err != nil {
+		_ = bolt.Close()
+		return nil, nil, fmt.Errorf("cluster: open snapshot store: %w", err)
+	}
+	return bolt, snaps, nil
 }
 
 // enterCluster makes a freshly started node a cluster member.
