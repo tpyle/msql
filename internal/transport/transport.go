@@ -274,8 +274,15 @@ func (t *Transport) Dial(ctx context.Context, addr string, stream byte) (net.Con
 	}
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
-	if err := clientHandshake(conn, t.cfg.Secret, stream); err != nil {
+	// A caller that gives up must not wait for a peer that accepted the
+	// connection and then stays silent.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	err = clientHandshake(conn, t.cfg.Secret, stream)
+	if !stop() || err != nil {
 		_ = conn.Close()
+		if err == nil {
+			err = ctx.Err()
+		}
 		return nil, fmt.Errorf("transport: handshake with %s: %w", addr, err)
 	}
 	_ = conn.SetDeadline(time.Time{})

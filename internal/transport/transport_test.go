@@ -371,3 +371,38 @@ func TestAdvertiseFor(t *testing.T) {
 		t.Errorf("got %q, %v", got, err)
 	}
 }
+
+// TestDialCancelDuringHandshake checks that cancelling the context ends a
+// dial to a peer that accepts the connection and then says nothing.
+func TestDialCancelDuringHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := ln.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+	defer func() {
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	}()
+	cli := listen(t, Config{Secret: []byte("s3cret")})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	began := time.Now()
+	conn, err := cli.Dial(ctx, ln.Addr().String(), StreamRPC)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("the dial must fail")
+	}
+	if d := time.Since(began); d > 2*time.Second {
+		t.Fatalf("the dial returned after %s", d)
+	}
+}

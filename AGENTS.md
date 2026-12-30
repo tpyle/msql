@@ -102,6 +102,9 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
   a disk I/O error (1802). A reader that finds the pool of a replaced
   database closed takes a connection from the new one (`Store.readConn`).
   The race shows on ext4 (CI) and almost never on tmpfs or overlayfs.
+  Because the deletion can happen after `Close` returned, every store
+  uses file names with a random part (`Store.id`): a node reopened in the
+  same directory must not lose its files to the store it replaced.
 - The read pool keeps one idle connection per CPU. With `database/sql`'s
   default of two, parallel readers opened and closed SQLite connections
   constantly, which cost several times more than the queries themselves.
@@ -143,9 +146,13 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
   to base a placement policy on.
 - The staleness bound (`WithMaxStaleness`, `Cluster.stale`) compares
   against `raft.LastContact`, so it bounds contact with the leader, not
-  apply lag. A stale query makes one attempt at the leader
-  (`staleRead`) and never waits in `forLeader`, so a cut-off replica
-  fails fast. A stale read-only transaction fails instead of moving to
+  apply lag. A stale query asks the leader it knows, and the one that
+  node names if leadership just moved (`staleReadFrom`), but never waits
+  in `forLeader`; the request is dropped as soon as Raft stops naming that
+  node as leader (`askWhileLeader`), so a cut-off replica fails fast.
+  Without a known leader the statement is started locally only to learn
+  whether it writes (`staleWithoutLeader`): writes are not subject to the
+  bound and take the normal write path. A stale read-only transaction fails instead of moving to
   the leader, where it would take the write lock.
 - `Recover` is a function, not an `Open` option, so that it cannot be left
   in a deployment's configuration and run on every start. It needs the

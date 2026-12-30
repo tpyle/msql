@@ -125,6 +125,8 @@ user the data may be old.
 
 Things to know:
 
+- The bound applies to reads. A statement that writes is replicated as
+  usual, also when it is run as a query (`INSERT ... RETURNING`).
 - The leader contacts every node several times per heartbeat timeout. A
   bound shorter than `WithHeartbeatTimeout` trips for no reason.
 - The bound is about contact, not about content. A node that is connected

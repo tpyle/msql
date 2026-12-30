@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -180,5 +181,99 @@ func TestStaleReadClosed(t *testing.T) {
 	_ = c.Close()
 	if _, err := c.BeginRead(context.Background(), time.Second); !command.IsKind(err, command.ErrClosed) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// TestStaleReadFollowsRedirect checks that a stale read sent to a node
+// that is not the leader is answered by the leader that node names.
+func TestStaleReadFollowsRedirect(t *testing.T) {
+	nodes := startCluster(t, 3)
+	leader := leaderOf(t, nodes)
+	var followers []*Cluster
+	for _, n := range nodes {
+		if n != leader {
+			followers = append(followers, n)
+		}
+	}
+	exec(t, leader, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	exec(t, leader, "INSERT INTO t VALUES(1)")
+	// The other follower knows the leader and says so.
+	eventually(t, "the follower to know the leader", func() bool {
+		_, addr := followers[1].Leader()
+		return addr == leader.Addr()
+	})
+	rows, err := followers[0].staleReadFrom(ctxT(t), followers[1].Addr(), stmt("SELECT count(*) FROM t"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(t, rows)[0][0].(int64); got != 1 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+// TestStaleReadGivesUpOnSilentLeader checks that a stale read does not
+// wait for its deadline on a node that accepts connections and never
+// answers, once Raft no longer takes that node for the leader.
+func TestStaleReadGivesUpOnSilentLeader(t *testing.T) {
+	nodes := startCluster(t, 2)
+	f := followerOf(t, nodes)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+		}
+	}()
+	began := time.Now()
+	_, err = f.staleReadFrom(context.Background(), ln.Addr().String(), stmt("SELECT 1"), time.Second)
+	if !command.IsKind(err, command.ErrStale) {
+		t.Fatalf("got %v", err)
+	}
+	if d := time.Since(began); d > 2*time.Second {
+		t.Fatalf("giving up took %s, the apply timeout is %s", d, f.cfg.ApplyTimeout)
+	}
+}
+
+// TestStaleWriteIsNotRefused checks that a statement that writes is not
+// held to the staleness bound: on a node that is cut off it waits for a
+// leader like any write instead of failing as an outdated read.
+func TestStaleWriteIsNotRefused(t *testing.T) {
+	nodes := startCluster(t, 1)
+	replica := replicaOf(t, nodes)
+	exec(t, nodes[0], "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	eventually(t, "the replica to have the table", func() bool {
+		_, err := replica.Query(ctxT(t), stmt("SELECT count(*) FROM t"), ReadOptions{})
+		return err == nil
+	})
+	if err := nodes[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the replica to forget the leader", func() bool {
+		_, addr := replica.Leader()
+		return addr == ""
+	})
+	bounded := ReadOptions{MaxStaleness: 100 * time.Millisecond}
+	if _, err := replica.Query(context.Background(), stmt("SELECT count(*) FROM t"), bounded); !command.IsKind(err, command.ErrStale) {
+		t.Fatalf("read: got %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	_, err := replica.Query(ctx, stmt("INSERT INTO t VALUES(1) RETURNING id"), bounded)
+	if !command.IsKind(err, command.ErrNoLeader) {
+		t.Fatalf("write: got %v", err)
+	}
+	if d := time.Since(began); d < 250*time.Millisecond {
+		t.Fatalf("the write gave up after %s without waiting for a leader", d)
+	}
+	if _, err := replica.Query(context.Background(), stmt("SELECT * FROM missing"), bounded); !command.IsKind(err, command.ErrSQL) {
+		t.Fatalf("invalid statement: got %v", err)
 	}
 }

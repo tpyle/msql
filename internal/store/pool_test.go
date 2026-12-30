@@ -486,3 +486,58 @@ func TestCloseRemovesFilesAfterReaders(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// TestReopenSurvivesLateReader checks that a result set left open across
+// Close cannot delete the files of a store opened later in the same
+// directory: the files of the closed store are removed only when the
+// result set is closed, by which time the directory has a new owner.
+func TestReopenSurvivesLateReader(t *testing.T) {
+	dir := t.TempDir()
+	first, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, first, stmt("CREATE TABLE t(id INTEGER PRIMARY KEY)"), stmt("INSERT INTO t VALUES(1)"))
+	rows, err := first.Query(context.Background(), stmt("SELECT id FROM t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPool := first.h.read
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close() }()
+	mustApply(t, second, stmt("CREATE TABLE t(id INTEGER PRIMARY KEY)"), stmt("INSERT INTO t VALUES(1), (2)"))
+	if first.h.path == second.h.path {
+		t.Fatal("two stores must not share a file name")
+	}
+
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-firstPool.drained
+	time.Sleep(50 * time.Millisecond) // let the delayed removal run
+	if _, err := os.Stat(second.h.path); err != nil {
+		t.Fatalf("the new store lost its database: %v", err)
+	}
+	// A connection opened now must see the data, not an empty database.
+	for range second.h.read.maxIdle + 2 {
+		c, err := second.h.read.get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer second.h.read.put(c, true)
+		r, err := queryConn(context.Background(), c, stmt("SELECT count(*) FROM t"), func(bool) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf, err := r.Buffer(); err != nil || buf.Data[0][0].I != 2 {
+			t.Fatalf("got %+v, %v", buf, err)
+		}
+	}
+}

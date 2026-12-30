@@ -410,30 +410,99 @@ func (c *Cluster) errStale(bound time.Duration, why string) *command.Error {
 		"the node has been out of contact with the leader for longer than %s and %s", bound, why)
 }
 
-// staleRead serves a query for a node that exceeded its staleness bound by
-// asking the leader once. It does not wait for a leader to appear: a node
-// that cannot reach one fails right away, so that a cut-off replica
-// answers quickly instead of holding every reader until its deadline.
+// leaderWatchInterval is how often a request made on behalf of a stale
+// read checks that Raft still names the node it was sent to as leader.
+const leaderWatchInterval = 20 * time.Millisecond
+
+// askWhileLeader sends req to addr and gives up as soon as Raft on this
+// node no longer names a leader, or names one other than addr or from.
+// from is the node that pointed at addr, which this node may still take
+// for the leader. A leader that stopped responding is thereby waited for
+// only as long as Raft takes to notice, not until the caller's deadline,
+// while a slow answer from a healthy leader is not cut short.
+func (c *Cluster) askWhileLeader(ctx context.Context, addr, from string, req *request) (*reply, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		t := time.NewTicker(leaderWatchInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, cur := c.Leader(); cur == "" || (cur != addr && cur != from) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	rep, _, err := c.callAddr(ctx, addr, req)
+	return rep, err
+}
+
+// staleRead serves a query for a node that exceeded its staleness bound.
+// A statement that writes is not subject to the bound and is replicated
+// like any write. A read is answered by the leader if this node knows of
+// one; it does not wait for a leader to appear, so that a cut-off replica
+// refuses quickly instead of holding every reader until its deadline.
 func (c *Cluster) staleRead(ctx context.Context, stmt command.Statement, bound time.Duration) (Rows, error) {
 	_, addr := c.Leader()
 	if addr == "" || addr == c.trans.Addr() {
+		return c.staleWithoutLeader(ctx, stmt, bound)
+	}
+	return c.staleReadFrom(ctx, addr, stmt, bound)
+}
+
+// staleWithoutLeader refuses a read on a stale node that knows no leader.
+// Whether the statement reads or writes only shows when it is run, so it
+// is started on the local read-only connection and its rows are dropped:
+// a read is refused, and a write goes the way of every write and waits
+// for a leader.
+func (c *Cluster) staleWithoutLeader(ctx context.Context, stmt command.Statement, bound time.Duration) (Rows, error) {
+	rows, err := c.store.Query(ctx, stmt)
+	switch {
+	case err == nil:
+		_ = rows.Close()
+		return nil, c.errStale(bound, "no leader is known")
+	case store.IsReadOnly(err):
+		return c.queryAsWrite(ctx, stmt)
+	case command.IsKind(err, command.ErrSQL):
+		return nil, err
+	default:
 		return nil, c.errStale(bound, "no leader is known")
 	}
+}
+
+// staleReadFrom asks the node at addr, taken to be the leader, to answer
+// a query. If that node names another leader, which happens right after
+// leadership moved, that one is asked as well.
+func (c *Cluster) staleReadFrom(ctx context.Context, addr string, stmt command.Statement, bound time.Duration) (Rows, error) {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
-	rep, _, err := c.callAddr(ctx, addr, &request{Op: opQuery, Stmt: stmt})
-	switch {
-	case err != nil:
-		return nil, c.errStale(bound, "the leader could not be reached: "+err.Error())
-	case rep.Err == nil:
-		return newBufferedRows(rep.Rows), nil
-	case store.IsReadOnly(rep.Err):
-		return c.queryAsWrite(ctx, stmt)
-	case command.IsKind(rep.Err, command.ErrSQL):
-		return nil, rep.Err
-	default:
-		return nil, c.errStale(bound, "the leader could not answer: "+rep.Err.Msg)
+	why := "no leader could answer"
+	from := addr
+	for range 2 {
+		rep, err := c.askWhileLeader(ctx, addr, from, &request{Op: opQuery, Stmt: stmt})
+		switch {
+		case err != nil:
+			return nil, c.errStale(bound, "the leader could not be reached: "+err.Error())
+		case rep.Err == nil:
+			return newBufferedRows(rep.Rows), nil
+		case store.IsReadOnly(rep.Err):
+			return c.queryAsWrite(ctx, stmt)
+		case command.IsKind(rep.Err, command.ErrSQL):
+			return nil, rep.Err
+		}
+		why = "the leader could not answer: " + rep.Err.Msg
+		next := rep.Err.Leader
+		if !isNotLeader(rep.Err) || next == "" || next == addr || next == c.trans.Addr() {
+			break
+		}
+		from, addr = addr, next
 	}
+	return nil, c.errStale(bound, why)
 }
 
 // Query runs a single statement and returns its rows. By default the

@@ -9,6 +9,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -72,6 +73,10 @@ func (h *handles) remove() {
 // use.
 type Store struct {
 	dir string
+	// id is part of every file name of this store. A store that was
+	// closed while a reader was still at work deletes its files late; a
+	// store opened in the same directory meanwhile must not lose its own.
+	id string
 
 	mu     sync.RWMutex
 	gen    int
@@ -99,7 +104,7 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("remove stale database file: %w", err)
 		}
 	}
-	s := &Store{dir: dir}
+	s := &Store{dir: dir, id: rand.Text()[:12]}
 	h, err := openHandles(s.nextPath())
 	if err != nil {
 		return nil, err
@@ -110,7 +115,7 @@ func Open(dir string) (*Store, error) {
 
 func (s *Store) nextPath() string {
 	s.gen++
-	return filepath.Join(s.dir, fmt.Sprintf("db-%d.sqlite", s.gen))
+	return filepath.Join(s.dir, fmt.Sprintf("db-%s-%d.sqlite", strings.ToLower(s.id), s.gen))
 }
 
 func dsn(path string, readOnly bool) string {

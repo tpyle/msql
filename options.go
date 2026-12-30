@@ -120,7 +120,8 @@ func WithReadConsistency(level ReadConsistency) Option {
 // with ErrStale, as does a read-only transaction. Without a bound, which
 // is the default, a node cut off from the cluster keeps serving the data
 // it has for as long as it runs. It can be overridden per call with
-// WithStaleness.
+// WithStaleness. The bound applies to reads only: a statement that writes,
+// such as INSERT ... RETURNING run as a query, is replicated as usual.
 //
 // The bound is on contact with the leader, which the leader keeps up with
 // heartbeats several times per heartbeat timeout; a bound below that
