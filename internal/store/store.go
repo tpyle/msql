@@ -44,10 +44,25 @@ type handles struct {
 	aux *sql.DB
 }
 
+// close closes the connections and deletes the database files. The files
+// are deleted once the last read connection is gone, which is right away
+// unless a reader is still using one; close does not wait for that.
 func (h *handles) close() {
 	h.write.close()
 	h.read.close()
 	_ = h.aux.Close()
+	select {
+	case <-h.read.drained:
+		h.remove()
+	default:
+		go func() {
+			<-h.read.drained
+			h.remove()
+		}()
+	}
+}
+
+func (h *handles) remove() {
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		_ = os.Remove(h.path + suffix)
 	}
@@ -145,6 +160,30 @@ func (s *Store) handles() (*handles, error) {
 	return s.h, nil
 }
 
+// readConn takes a read connection from the pool of the current database.
+// A restore can replace the database between looking it up and asking its
+// pool, which is then closed; the connection is taken from the new one.
+func (s *Store) readConn() (*connPool, *conn, error) {
+	for {
+		h, err := s.handles()
+		if err != nil {
+			return nil, nil, err
+		}
+		c, err := h.read.get()
+		if err == nil {
+			return h.read, c, nil
+		}
+		if !errors.Is(err, ErrClosed) {
+			return nil, nil, toError(err)
+		}
+		// The pool is closed: either the database was replaced, or the
+		// store is closing and has not said so yet.
+		if cur, herr := s.handles(); herr != nil || cur == h {
+			return nil, nil, ErrClosed
+		}
+	}
+}
+
 // Close releases the database and deletes its files.
 func (s *Store) Close() error {
 	s.mu.Lock()
@@ -187,15 +226,11 @@ func IsReadOnly(err error) bool {
 // A statement that would modify the database fails with an error for which
 // IsReadOnly returns true, without having changed anything.
 func (s *Store) Query(ctx context.Context, stmt command.Statement) (*Rows, error) {
-	h, err := s.handles()
+	pool, c, err := s.readConn()
 	if err != nil {
 		return nil, err
 	}
-	c, err := h.read.get()
-	if err != nil {
-		return nil, toError(err)
-	}
-	return queryConn(ctx, c, stmt, func(healthy bool) { h.read.put(c, healthy) })
+	return queryConn(ctx, c, stmt, func(healthy bool) { pool.put(c, healthy) })
 }
 
 // Session is an open write transaction on the single write connection. While
@@ -558,19 +593,15 @@ type ReadSession struct {
 
 // BeginRead opens a read-only transaction on the local database.
 func (s *Store) BeginRead(ctx context.Context) (*ReadSession, error) {
-	h, err := s.handles()
+	pool, c, err := s.readConn()
 	if err != nil {
 		return nil, err
 	}
-	c, err := h.read.get()
-	if err != nil {
-		return nil, toError(err)
-	}
 	if err := c.run(ctx, "BEGIN"); err != nil {
-		h.read.put(c, false)
+		pool.put(c, false)
 		return nil, toError(err)
 	}
-	return &ReadSession{pool: h.read, conn: c}, nil
+	return &ReadSession{pool: pool, conn: c}, nil
 }
 
 // Query runs a statement inside the read-only transaction and buffers its

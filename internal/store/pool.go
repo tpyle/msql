@@ -24,18 +24,38 @@ import (
 // the number of concurrent readers is not limited. It keeps one idle
 // connection per CPU: enough that parallel readers do not open and close
 // connections all the time, which costs far more than a query.
+//
+// The pool counts the connections that exist or are being opened, and
+// closes drained once it has been closed and the last of them is gone.
+// Only then may the database files be deleted: a connection opens the
+// write-ahead log on its first query, and SQLite looks the database file
+// up by name to do so.
 type connPool struct {
 	drv     driver.Driver
 	dsn     string
 	maxIdle int
+	drained chan struct{}
 
 	mu     sync.Mutex
 	idle   []*conn
+	live   int
 	closed bool
 }
 
 func newConnPool(drv driver.Driver, dsn string) *connPool {
-	return &connPool{drv: drv, dsn: dsn, maxIdle: max(4, runtime.GOMAXPROCS(0))}
+	return &connPool{drv: drv, dsn: dsn, maxIdle: max(4, runtime.GOMAXPROCS(0)), drained: make(chan struct{})}
+}
+
+// gone records that n connections no longer exist. The caller holds mu.
+func (p *connPool) gone(n int) {
+	p.live -= n
+	if p.closed && p.live == 0 {
+		select {
+		case <-p.drained:
+		default:
+			close(p.drained)
+		}
+	}
 }
 
 // get returns an idle connection or opens a new one.
@@ -51,8 +71,16 @@ func (p *connPool) get() (*conn, error) {
 		p.mu.Unlock()
 		return c, nil
 	}
+	p.live++
 	p.mu.Unlock()
-	return openConn(p.drv, p.dsn, readStmtCache)
+	c, err := openConn(p.drv, p.dsn, readStmtCache)
+	if err != nil {
+		p.mu.Lock()
+		p.gone(1)
+		p.mu.Unlock()
+		return nil, err
+	}
+	return c, nil
 }
 
 // put returns a connection to the pool. A connection that is not known to
@@ -66,18 +94,28 @@ func (p *connPool) put(c *conn, healthy bool) {
 	}
 	p.mu.Unlock()
 	_ = c.close()
+	p.mu.Lock()
+	p.gone(1)
+	p.mu.Unlock()
 }
 
 // close closes the idle connections. Connections in use are closed when
-// they are returned.
+// they are returned; drained is closed after the last one.
 func (p *connPool) close() {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	idle := p.idle
 	p.idle, p.closed = nil, true
 	p.mu.Unlock()
 	for _, c := range idle {
 		_ = c.close()
 	}
+	p.mu.Lock()
+	p.gone(len(idle))
+	p.mu.Unlock()
 }
 
 func namedArgs(stmt command.Statement) []driver.NamedValue {

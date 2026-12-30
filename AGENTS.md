@@ -95,6 +95,13 @@ License: MIT. Pure Go, must build with `CGO_ENABLED=0`.
   `Scan`. Rows that arrive from another node are buffered and use the
   plain `rows` type. `TestDirectScanMatchesBuffered` keeps the two paths
   producing identical values.
+- The files of a replaced or closed database are deleted only after its
+  last read connection is gone (`connPool.drained`). A connection opens
+  the write-ahead log on its first query, and SQLite then looks the
+  database file up by name; deleting it earlier made that query fail with
+  a disk I/O error (1802). A reader that finds the pool of a replaced
+  database closed takes a connection from the new one (`Store.readConn`).
+  The race shows on ext4 (CI) and almost never on tmpfs or overlayfs.
 - The read pool keeps one idle connection per CPU. With `database/sql`'s
   default of two, parallel readers opened and closed SQLite connections
   constantly, which cost several times more than the queries themselves.
