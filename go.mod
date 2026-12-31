@@ -6,7 +6,7 @@ require (
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
-	go.etcd.io/bbolt v1.4.1
+	go.etcd.io/bbolt v1.5.1
 	golang.org/x/sync v0.25.0
 	modernc.org/sqlite v1.64.0
 )
